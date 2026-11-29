@@ -159,13 +159,17 @@ pub(super) fn key_down(h: HWND, vk: u16) {
                 Some(Kind::Toggle(t)) => set_toggle(h, st, t, false),
                 _ => {}
             },
-            VK_SPACE => match kind {
-                Some(Kind::Toggle(t)) => { let on = !toggle_on(t); set_toggle(h, st, t, on); }
-                Some(Kind::ModelShow(i)) => toggle_model(st, i),
-                Some(Kind::Pick(p)) => step_pick(h, st, p, 1),
-                Some(Kind::Nav(_)) | Some(Kind::Jump(..)) | Some(Kind::Run(_)) | Some(Kind::Field(_)) | Some(Kind::Key(_)) => activate(h, st),
-                _ => {}
-            },
+            VK_SPACE => {
+                let used = matches!(kind, Some(Kind::Toggle(_) | Kind::ModelShow(_) | Kind::Pick(_) | Kind::Nav(_) | Kind::Jump(..) | Kind::Run(_) | Kind::Field(_) | Kind::Key(_)));
+                SPACE_USED.set(used);
+                match kind {
+                    Some(Kind::Toggle(t)) => { let on = !toggle_on(t); set_toggle(h, st, t, on); }
+                    Some(Kind::ModelShow(i)) => toggle_model(st, i),
+                    Some(Kind::Pick(p)) => step_pick(h, st, p, 1),
+                    Some(Kind::Nav(_)) | Some(Kind::Jump(..)) | Some(Kind::Run(_)) | Some(Kind::Field(_)) | Some(Kind::Key(_)) => activate(h, st),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     });
@@ -176,11 +180,14 @@ pub(super) fn key_down(h: HWND, vk: u16) {
 pub(super) fn char_in(h: HWND, c: char) {
     with(|st| {
         if c.is_control() { return; }
+        // The space a Space press types after it switched a row stays out of the search, so the row keeps the cursor.
+        if c == ' ' && SPACE_USED.replace(false) { return; }
         if st.capture.is_some() || PICK.get().is_some() { return; }
         if st.edit.is_none() { SEARCH_BLUR.set(false); CARET_ON.set(true); }
         if let Some((_, t)) = st.edit.as_mut() { if t.chars().count() < 200 { t.push(c); } return; }
         // Typing searches: every setting on the home page, the shortcut list on its own page.
-        if has_search(st.page) && (st.sel_all || st.query.chars().count() < 40) {
+        // A space never starts a search: it only separates words in one.
+        if has_search(st.page) && (st.sel_all || st.query.chars().count() < 40) && !(c == ' ' && (st.query.is_empty() || st.sel_all)) {
             if st.sel_all { st.query.clear(); st.sel_all = false; }
             st.query.push(c);
             st.rows = build_rows(st);

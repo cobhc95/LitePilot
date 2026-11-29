@@ -19,6 +19,48 @@ impl HttpCancel {
 
 struct Url { secure: bool, host: String, port: u16, path: String }
 
+/// One WinHTTP session for every API request, model list and web lookup, kept for the app's life. WinHTTP keeps
+/// finished connections open inside its session, so the next request to the same server skips the connection and
+/// TLS handshake (0.1 to 0.4 s per message). A session per request, as before, threw every connection away.
+fn session() -> Option<*mut c_void> {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let h = *S.get_or_init(|| unsafe {
+        let agent = w(&format!("LitePilot/{}", crate::core::VERSION));
+        WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0) as usize
+    });
+    (h != 0).then_some(h as *mut c_void)
+}
+
+/// Opens a connection to the server of `url` ahead of the first message (a HEAD request, no key sent), so it is
+/// ready and pooled when the message goes. At most once a minute per server; runs in the background.
+pub fn warm(url: &str) {
+    static LAST: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+    let Some(u) = parse_url(url) else { return };
+    {
+        let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if l.iter().any(|(h, t)| *h == u.host && t.elapsed().as_secs() < 60) { return; }
+        l.retain(|(h, _)| *h != u.host);
+        l.push((u.host.clone(), std::time::Instant::now()));
+    }
+    std::thread::spawn(move || unsafe {
+        let Some(s) = session() else { return };
+        let c = WinHttpConnect(s, w(&u.host).as_ptr(), u.port, 0);
+        if c.is_null() { return; }
+        let r = WinHttpOpenRequest(c, w("HEAD").as_ptr(), w(&u.path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if u.secure { WINHTTP_FLAG_SECURE } else { 0 });
+        if !r.is_null() {
+            WinHttpSetTimeouts(r, 0, 5_000, 5_000, 5_000);
+            if WinHttpSendRequest(r, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0 && WinHttpReceiveResponse(r, std::ptr::null_mut()) != 0 {
+                // Read what little there is, so the connection goes back to the pool ready for the next request.
+                let mut buf = [0u8; 512];
+                let mut n = 0u32;
+                while WinHttpReadData(r, buf.as_mut_ptr() as _, buf.len() as u32, &mut n) != 0 && n > 0 {}
+            }
+            WinHttpCloseHandle(r);
+        }
+        WinHttpCloseHandle(c);
+    });
+}
+
 fn parse_url(u: &str) -> Option<Url> {
     let (secure, rest) = match u.split_once("://")? {
         ("https", r) => (true, r),
@@ -71,14 +113,12 @@ pub fn fetch(url: &str, max: usize) -> Option<Vec<u8>> {
 pub fn get_text(url: &str, headers: &[(String, String)]) -> Result<String, String> {
     let u = parse_url(url).ok_or_else(|| format!("Invalid base URL: {url}"))?;
     unsafe {
-        let agent = w(&format!("LitePilot/{}", crate::core::VERSION));
-        let s = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
-        if s.is_null() { return Err("Network setup failed.".into()); }
-        WinHttpSetTimeouts(s, 0, 10_000, 15_000, 30_000);
+        let Some(s) = session() else { return Err("Network setup failed.".into()) };
         let c = WinHttpConnect(s, w(&u.host).as_ptr(), u.port, 0);
         let r = if c.is_null() { std::ptr::null_mut() } else {
             WinHttpOpenRequest(c, w("GET").as_ptr(), w(&u.path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if u.secure { WINHTTP_FLAG_SECURE } else { 0 })
         };
+        if !r.is_null() { WinHttpSetTimeouts(r, 0, 10_000, 15_000, 30_000); }
         let hs: String = headers.iter().map(|(k, v)| format!("{k}: {v}
 ")).collect();
         let hw = w(&hs);
@@ -97,7 +137,8 @@ pub fn get_text(url: &str, headers: &[(String, String)]) -> Result<String, Strin
                 out.extend_from_slice(&buf[..n as usize]);
             }
         }
-        for h in [r, c, s] { if !h.is_null() { WinHttpCloseHandle(h); } }
+        // The session stays open: it holds the connection for the next request.
+        for h in [r, c] { if !h.is_null() { WinHttpCloseHandle(h); } }
         if !ok { return Err("Couldn't reach the provider. Check the base URL and your connection.".into()); }
         let text = String::from_utf8_lossy(&out).into_owned();
         if status >= 300 { return Err(http_error(status, &text)); }
@@ -114,15 +155,13 @@ pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn F
         sink(Event::Error(format!("{what} failed (Windows error {code}). Check the base URL and your connection.")))
     };
     unsafe {
-        let agent = w(&format!("LitePilot/{}", crate::core::VERSION));
-        let s = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
-        if s.is_null() { return fail("Network setup"); }
-        WinHttpSetTimeouts(s, 0, 15_000, 30_000, 180_000);
+        let Some(s) = session() else { return fail("Network setup") };
         let c = WinHttpConnect(s, w(&u.host).as_ptr(), u.port, 0);
-        if c.is_null() { WinHttpCloseHandle(s); return fail("Connection"); }
+        if c.is_null() { return fail("Connection"); }
         let flags = if u.secure { WINHTTP_FLAG_SECURE } else { 0 };
         let r = WinHttpOpenRequest(c, w("POST").as_ptr(), w(&u.path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), flags);
-        if r.is_null() { WinHttpCloseHandle(c); WinHttpCloseHandle(s); return fail("Request"); }
+        if r.is_null() { WinHttpCloseHandle(c); return fail("Request"); }
+        WinHttpSetTimeouts(r, 0, 15_000, 30_000, 180_000);
         cancel.0.store(r, Ordering::SeqCst);
 
         let headers: String = req.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
@@ -172,6 +211,5 @@ pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn F
         }
         cancel.cancel();
         WinHttpCloseHandle(c);
-        WinHttpCloseHandle(s);
     }
 }

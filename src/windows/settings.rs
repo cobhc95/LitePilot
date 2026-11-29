@@ -213,6 +213,8 @@ thread_local! {
     static SEARCH_HOVER: Cell<bool> = const { Cell::new(false) };
     static SEARCH_BLUR: Cell<bool> = const { Cell::new(false) };
     static CARET_ON: Cell<bool> = const { Cell::new(true) };
+    /// Space just switched or opened the selected row: the space character it also types must not go to the search.
+    static SPACE_USED: Cell<bool> = const { Cell::new(false) };
     /// The pointer is over the "back" crumb at the top of a sub-page.
     static BACK_HOVER: Cell<bool> = const { Cell::new(false) };
     /// The colour picker, while open: (which custom colour, [hue 0-360, saturation 0-1, brightness 0-1], active bar).

@@ -391,6 +391,8 @@ fn chip_label(p: &Profile) -> String {
         ("meta", true) => "META".into(),
         ("meta", false) => p.model.trim_start_matches("muse-").split('-').next().unwrap_or(&p.model).to_uppercase(),
         (_, true) => p.name.clone(),
+        // A Muse model through Meta's API reads as it does in the menu ("Spark 1.3 Contributor").
+        (_, false) if p.model.starts_with("muse-") => cli::muse_label(&p.model),
         (_, false) => p.model.clone(),
     }
 }
@@ -931,6 +933,8 @@ pub fn show() {
     let a = app();
     // Keep an API account's model list fresh in the background (does nothing for Claude and ChatGPT, or when it is recent).
     refresh_models_if_stale(&a.cfg.active_profile().clone());
+    // And have its connection open before the first message (no key sent), so the reply doesn't wait for the handshake.
+    { let p = a.cfg.active_profile(); if !p.is_login() && !p.base_url.is_empty() { http::warm(&crate::core::models::list_url(&p.base_url)); } }
     // Which accounts are signed in, for the account lists (only when the last check is old).
     super::signin::refresh(&[a.hwnd as isize, a.settings as isize], false);
     if a.visible { return unsafe {

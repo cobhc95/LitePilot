@@ -380,6 +380,19 @@ pub(super) unsafe fn paint_prompt(h: HWND) {
         GetTextExtentPoint32W(hdc, rest.as_ptr(), rest.len() as i32 - 1, &mut rs);
         let (kw, kh) = (ks.cx + s(8), ks.cy);
         let mut x = r.left + s(7) + sz.cx + s(10);
+        // Drawn only when all of it fits the typing area: a long model name leaves less room, and a hint cut short
+        // ran under the mic and menu buttons. Clipped to the area too, so nothing ever lands on them.
+        // The room ends at the typing area or the first button on its right (mic, else menu), whichever comes first:
+        // with a very wide model name the typing box can reach under the buttons.
+        let first_btn = if IsWindowVisible(a.mic_btn) != 0 { a.mic_btn } else { a.btn };
+        let mut br: RECT = std::mem::zeroed();
+        GetWindowRect(first_btn, &mut br);
+        let mut bl = POINT { x: br.left, y: br.top };
+        ScreenToClient(h, &mut bl);
+        let end = r.right.min(bl.x - s(6));
+        let fits = x + ss.cx + s(10) + kw + s(5) + rs.cx <= end;
+        IntersectClipRect(hdc, r.left, r.top, end, r.bottom);
+        if fits {
         let ty = r.top + (sz.cy - ks.cy) / 2 + s(1);
         TextOutW(hdc, x, ty, sep.as_ptr(), 1);
         x += ss.cx + s(10);
@@ -392,6 +405,7 @@ pub(super) unsafe fn paint_prompt(h: HWND) {
         SelectObject(hdc, ob);
         SelectObject(hdc, op);
         DeleteObject(pen as _);
+        }
         SelectObject(hdc, a.font as _);
         DeleteObject(small as _);
     }

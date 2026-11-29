@@ -73,6 +73,8 @@ pub fn parse(body: &str, format: ApiFormat, base: &str) -> Vec<Found> {
         // Only what clearly isn't a chat model is left out; providers name the chat type differently ("chat", "model", "llm").
         let kind = m["type"].as_str().unwrap_or("").to_ascii_lowercase();
         if ["embed", "image", "audio", "moderation", "rerank", "speech", "tts", "transcri"].iter().any(|k| kind.contains(k)) { continue; }
+        // Some providers list transcription, image and segmentation models without a type: their names say so.
+        if not_chat(id) { continue; }
         let (f, b) = match m["api"].as_object() {
             Some(api) => {
                 if let Some(u) = api.get("chat-completions").and_then(|a| a["base_url"].as_str()) { (ApiFormat::OpenAi, u) }
@@ -94,6 +96,13 @@ pub fn parse(body: &str, format: ApiFormat, base: &str) -> Vec<Found> {
         }
     }
     out
+}
+
+/// A model whose name marks it as something other than chat (speech to text, pictures, embeddings, segmentation).
+fn not_chat(id: &str) -> bool {
+    let l = id.to_ascii_lowercase();
+    ["transcribe", "whisper", "-tts", "tts-", "embedding", "embed-", "-image", "image-", "dall-e", "moderation", "rerank"].iter().any(|k| l.contains(k))
+        || l.starts_with("sam-")
 }
 
 fn clean(account: &str) -> String { account.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect() }
@@ -167,6 +176,13 @@ pub fn effective_effort(dir: &Path, account: &str, model: &str, wanted: &str) ->
 mod tests {
     use super::*;
     fn found(id: &str, f: ApiFormat, base: &str) -> Found { Found { id: id.into(), name: id.into(), format: f, base: base.into(), vendor: vendor(id, None), efforts: None } }
+    #[test]
+    fn non_chat_models_are_left_out_by_name() {
+        let body = r#"{"data":[{"id":"muse-ember-1.0"},{"id":"muse-voice-transcribe-1.0"},{"id":"muse-image-1.0"},{"id":"sam-3.1"},{"id":"muse-spark-1.3-contributor"},{"id":"text-embedding-3-large"}]}"#;
+        let ids: Vec<String> = parse(body, ApiFormat::OpenAi, "https://api.meta.ai/v1").into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["muse-ember-1.0", "muse-spark-1.3-contributor"]);
+    }
+
     #[test]
     fn opencode_list_keeps_only_models_we_can_talk_to() {
         let body = r#"{"data":[
