@@ -29,7 +29,9 @@ pub fn effective(mode: &str, is_login: bool) -> &'static str {
 }
 
 #[derive(Debug, PartialEq)]
-pub enum Cmd { Remember(String), Forget(String), /// Open the list of memories in Settings.
+pub enum Cmd { Remember(String), /// Remove the few memories these words name (none if they name too many).
+    Forget(String), /// Remove every memory these words name ("everything about X").
+    ForgetEvery(String), /// Open the list of memories in Settings.
     Manage, /// Open Tidy memories in Settings.
     Tidy }
 
@@ -48,17 +50,22 @@ fn strip_polite(t: &str) -> String {
 }
 
 /// What to forget, from the words after "remove" / "delete" ...: drops quotes and filler like "everything about".
-/// "all" or "everything" alone means the whole list (an empty query).
-fn forget_query(q: &str) -> Option<String> {
+/// "all" or "everything" alone means the whole list (an empty query); "everything about X" means every match.
+/// Words that only point back ("that", "the last one") name no memory, so the message goes to the assistant,
+/// which knows what they refer to.
+fn forget_query(q: &str) -> Option<Cmd> {
     let mut q = q.trim().trim_matches(['"', '\'', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}']).trim().to_string();
+    let mut every = false;
     loop {
         let l = q.to_lowercase();
-        let Some(p) = ["everything about ", "anything about ", "all memories about ", "all the memories about ", "memories about ", "memory about ", "entries about ", "all about ", "the ", "all ", "any "].iter().find(|p| l.starts_with(*p)) else { break };
+        let Some(p) = ["everything about ", "anything about ", "all memories about ", "all the memories about ", "all my memories about ", "memories about ", "memory about ", "entries about ", "all about ", "the ", "all ", "any "].iter().find(|p| l.starts_with(*p)) else { break };
+        every |= p.starts_with("everything") || p.starts_with("anything") || p.starts_with("all");
         q = q[p.len()..].trim().to_string();
     }
     let l = q.to_lowercase();
-    if matches!(l.as_str(), "all" | "everything") { return Some(String::new()); }
-    (q.chars().count() >= 3).then_some(q)
+    if matches!(l.as_str(), "all" | "everything") { return Some(Cmd::Forget(String::new())); }
+    if q.chars().count() < 3 || named_words(&q).is_empty() { return None; }
+    Some(if every { Cmd::ForgetEvery(q) } else { Cmd::Forget(q) })
 }
 
 /// Words that point at the saved memories ("from my saved memories", "in memory", "notes").
@@ -84,15 +91,16 @@ fn parse_delete(text: &str) -> Option<Cmd> {
     let bl = body.to_lowercase();
     // "X from (my / your / the) (saved) memories": the memories are named after the last " from ".
     if let Some(i) = bl.rfind(" from ").filter(|i| names_memory(&bl[i + 6..])) {
-        return forget_query(&body[..i]).map(Cmd::Forget);
+        return forget_query(&body[..i]);
     }
     // "X in memory", "memories about X", "X memories".
     for tail in [" in my memory", " in memory", " in my memories", " in memories", " memories", " memory", " entries", " facts"] {
-        if bl.ends_with(tail) && body.is_char_boundary(body.len() - tail.len()) { return forget_query(&body[..body.len() - tail.len()]).map(Cmd::Forget); }
+        if bl.ends_with(tail) && body.is_char_boundary(body.len() - tail.len()) { return forget_query(&body[..body.len() - tail.len()]); }
     }
-    if let Some(rest) = ["the memories about ", "memories about ", "my memories about ", "saved memories about "].iter().find(|p| bl.starts_with(*p)) { return forget_query(&body[rest.len()..]).map(Cmd::Forget); }
+    if ["all memories about ", "all the memories about ", "all my memories about "].iter().any(|p| bl.starts_with(*p)) { return forget_query(body); }
+    if let Some(rest) = ["the memories about ", "memories about ", "my memories about ", "saved memories about "].iter().find(|p| bl.starts_with(*p)) { return forget_query(&body[rest.len()..]); }
     // "forget about X" needs no mention of memory; plain "forget X" does.
-    if verb == "forget about " { return forget_query(body).map(Cmd::Forget); }
+    if verb == "forget about " { return forget_query(body); }
     None
 }
 
@@ -127,7 +135,7 @@ pub fn parse_command(text: &str) -> Option<Cmd> {
     }
     if matches!(lower.trim_end_matches('.'), "forget everything" | "forget all memories" | "forget all my memories") { return Some(Cmd::Forget(String::new())); }
     if let Some(r) = rest(&["forget that ", "forget:", "please forget that ", "please forget:"]) {
-        return (!r.is_empty()).then_some(Cmd::Forget(r));
+        return (!named_words(&r).is_empty()).then_some(Cmd::Forget(r));
     }
     None
 }
@@ -170,6 +178,47 @@ pub fn add(list: &mut Vec<String>, fact: &str) -> Result<String, String> {
     }
     list.push(f.clone());
     Ok(f)
+}
+
+/// Words that point at something instead of naming it. A delete made only of these (with "that", "it" and the
+/// other filler `stems` drops) names no memory.
+const VAGUE: &[&str] = &["this", "that", "these", "those", "last", "first", "one", "ones", "thing", "things", "stuff", "fact", "facts",
+    "memory", "memories", "entry", "entries", "item", "items", "previous", "above", "earlier", "said", "again", "latest", "saved",
+    "remembered", "note", "notes", "info", "information", "detail", "details", "other", "same", "bit", "part", "line", "lines"];
+
+/// The words a delete names memories by, as stems.
+fn named_words(q: &str) -> Vec<String> {
+    let kept: Vec<&str> = q.split(|c: char| !c.is_alphanumeric()).filter(|w| !VAGUE.contains(&w.to_lowercase().as_str())).collect();
+    stems(&kept.join(" "))
+}
+
+/// Why nothing was forgotten.
+#[derive(Debug, PartialEq)]
+pub enum ForgetErr { /// The words name no memory ("that", "the last one").
+    Vague, NoMatch, /// More memories match than the delete may remove at once.
+    TooMany(usize) }
+
+/// The most memories one ordinary delete removes. More needs "everything about ...".
+pub const MAX_FORGET: usize = 3;
+
+/// Removes the memories `query` names: a memory that is exactly the query, else every memory that has each of
+/// its words as a whole word (plural and typo forms count; "car" doesn't match "cardiology", "that" matches
+/// nothing). With `max`, nothing is removed when more memories than that match.
+pub fn forget_named(list: &mut Vec<String>, query: &str, max: Option<usize>) -> Result<Vec<String>, ForgetErr> {
+    let norm = |x: &str| x.trim().trim_end_matches('.').trim().to_lowercase();
+    let q = norm(query);
+    let exact = list.iter().any(|x| norm(x) == q);
+    // A longer quote from a memory (an assistant's [[forget:]] often copies part of one) names the memories that contain it.
+    let phrase = !exact && q.chars().count() >= 12 && list.iter().any(|x| x.to_lowercase().contains(&q));
+    let words = named_words(query);
+    if !exact && !phrase && words.is_empty() { return Err(ForgetErr::Vague); }
+    let hit = |x: &String| if exact { norm(x) == q } else if phrase { x.to_lowercase().contains(&q) } else { let f = stems(x); words.iter().all(|w| f.iter().any(|y| near(y, w))) };
+    let n = list.iter().filter(|x| hit(x)).count();
+    if n == 0 { return Err(ForgetErr::NoMatch); }
+    if max.is_some_and(|m| n > m) { return Err(ForgetErr::TooMany(n)); }
+    let (gone, keep): (Vec<String>, Vec<String>) = std::mem::take(list).into_iter().partition(|x| hit(x));
+    *list = keep;
+    Ok(gone)
 }
 
 /// Removes every fact containing all the words of `query` (any case); an empty query removes everything.
@@ -568,7 +617,7 @@ mod tests {
         assert_eq!(parse_command("forget it"), None);
         assert_eq!(parse_command("remove glide studio from memories please."), Some(Cmd::Forget("glide studio".into())));
         assert_eq!(parse_command("Delete \u{201C}Glide Studio\u{201D} from my memory"), Some(Cmd::Forget("Glide Studio".into())));
-        assert_eq!(parse_command("please erase everything about my old car from memory!"), Some(Cmd::Forget("my old car".into())));
+        assert_eq!(parse_command("please erase everything about my old car from memory!"), Some(Cmd::ForgetEvery("my old car".into())));
         assert_eq!(parse_command("forget about the Colchester flat"), Some(Cmd::Forget("Colchester flat".into())));
         assert_eq!(parse_command("delete all memories"), Some(Cmd::Forget(String::new())));
         assert_eq!(parse_command("remove everything from memory"), Some(Cmd::Forget(String::new())));
@@ -587,6 +636,35 @@ mod tests {
         assert_eq!(parse_command("is it done now?"), None);
         assert!(wants_delete("please remove it from my saved memories") && !wants_delete("can you double check"));
         assert_eq!(parse_command("remember that a\nand b"), None);
+        // Words that only point back go to the assistant, which knows what they mean.
+        for t in ["remove that from memory", "delete this from my memories", "remove the last one from memory", "forget about that",
+            "Forget that.", "remove that from your saved memories please", "delete those memories"] {
+            assert_eq!(parse_command(t), None, "{t}");
+        }
+        assert_eq!(parse_command("remove all memories about my old car"), Some(Cmd::ForgetEvery("my old car".into())));
+    }
+    #[test]
+    fn a_delete_removes_only_the_memories_it_names() {
+        let facts = ["You prefer coding prompts that are short", "That's all I have stored", "Owns a 2018 Suzuki Swift that he uses to commute",
+            "Plays an ESP E-II Horizon guitar", "Plays a Cort EVL-K6 guitar", "Sold a Yamaha RBX760A bass", "Works in cardiology clinics"];
+        let mut l: Vec<String> = facts.iter().map(|s| s.to_string()).collect();
+        // The 0.1.76 bug: "that" matched every memory with those letters in it.
+        assert_eq!(forget_named(&mut l, "that", Some(MAX_FORGET)), Err(ForgetErr::Vague));
+        assert_eq!(forget_named(&mut l, "the last one", Some(MAX_FORGET)), Err(ForgetErr::Vague));
+        assert_eq!(forget_named(&mut l, "car", Some(MAX_FORGET)), Err(ForgetErr::NoMatch));
+        assert_eq!(l.len(), facts.len());
+        // The exact fact, as an assistant's [[forget:]] line gives it, removes just that one.
+        assert_eq!(forget_named(&mut l, "That's all I have stored.", Some(MAX_FORGET)).unwrap(), ["That's all I have stored"]);
+        // So does a quote from one.
+        assert_eq!(forget_named(&mut l, "coding prompts that are", Some(MAX_FORGET)).unwrap(), ["You prefer coding prompts that are short"]);
+        l.push("You prefer coding prompts that are short".into());
+        assert_eq!(forget_named(&mut l, "Suzuki Swift", Some(MAX_FORGET)).unwrap().len(), 1);
+        assert_eq!(forget_named(&mut l, "guitars", Some(MAX_FORGET)).unwrap().len(), 2);
+        assert_eq!(l.len(), facts.len() - 4);
+        let mut many: Vec<String> = (0..5).map(|i| format!("Plays guitar number {i}")).collect();
+        assert_eq!(forget_named(&mut many, "guitar", Some(MAX_FORGET)), Err(ForgetErr::TooMany(5)));
+        assert_eq!(many.len(), 5);
+        assert_eq!(forget_named(&mut many, "guitar", None).unwrap().len(), 5);
     }
     #[test]
     fn refuses_secrets() {

@@ -346,7 +346,12 @@ fn chip_label(p: &Profile) -> String {
 /// The logo to draw beside the chip, only while the button is showing the chip (not "Thinking" or "Copied").
 fn chip_logo(a: &App) -> Option<&'static str> {
     let p = a.cfg.active_profile();
-    let kind = match p.kind.as_str() { "claude" => "claude", "codex" => "codex", "gemini" => "gemini", "meta" => "meta", _ => return None };
+    let kind = match p.kind.as_str() {
+        "claude" => "claude", "codex" => "codex", "gemini" => "gemini", "meta" => "meta",
+        // An API account gets DeepSeek's whale when it is DeepSeek's own API or a DeepSeek model.
+        _ if p.base_url.to_lowercase().contains("deepseek.com") || p.model.to_lowercase().starts_with("deepseek") => "deepseek",
+        _ => return None,
+    };
     (get_text(a.header) == chip_label(p)).then_some(kind)
 }
 
@@ -1070,7 +1075,7 @@ fn finish(a: &mut App) {
     update_header();
     unsafe { InvalidateRect(a.view, std::ptr::null(), 0); }
     if a.dirty { render_tail(); }
-    let (saved, forgot) = save_memory_lines(a);
+    let (saved, forgot, broad) = save_memory_lines(a);
     // Proposed fixes ([[fix: ...]]) become cards with Run / Skip links; nothing runs until the user clicks and confirms.
     let first_fix = super::fix::next_number(&a.msgs[..a.msgs.len().saturating_sub(1)]);
     if let Some(m) = a.msgs.last_mut().filter(|m| m.role == "assistant" && m.text.contains("[[fix:")) {
@@ -1084,11 +1089,14 @@ fn finish(a: &mut App) {
     let mut done: Vec<String> = vec![];
     if !saved.is_empty() { done.push(format!("Remembered: {}", saved.join("; "))); }
     if !forgot.is_empty() { done.push(format!("Forgot: {}", forgot.join("; "))); }
+    if !broad.is_empty() {
+        done.push(format!("Not removed, too broad: {}. To remove all of them, type: remove everything about <those words> from memories", broad.join("; ")));
+    }
     // The user asked to delete a memory but nothing was removed: whatever the reply claims, say what is true.
     let wanted = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| memory::wants_delete(&m.text));
     if !forgot.is_empty() { memory_changed(done.join(". ")); }
     else if !done.is_empty() { note(done.join(". ")); }
-    else if wanted {
+    else if wanted && broad.is_empty() {
         note("Nothing was removed from memory, whatever the reply above says. To delete, type: remove <words> from memories (for example: remove Glide Studio from memories).".into());
     }
     // A stopped or failed reply ends the engine; have the next one ready before the next message.
@@ -1102,32 +1110,41 @@ fn finish(a: &mut App) {
 /// Every account's save lines: the facts go into LitePilot's memory and the lines come out of the reply.
 /// Also the delete lines (`[[forget: words]]`), which count only when the user's own message asked to forget or
 /// delete something, so text from the web can't wipe memories. Returns the facts saved and the facts forgotten, for a note.
-fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>) {
+fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>, Vec<String>) {
     let p = a.cfg.active_profile().clone();
-    if memory::effective(&p.memory, p.is_login()) == "off" { return (vec![], vec![]); }
+    if memory::effective(&p.memory, p.is_login()) == "off" { return (vec![], vec![], vec![]); }
     let asked = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| {
         let l = m.text.to_lowercase();
         // Deleting, and changing a saved fact (old one out, corrected one in).
         ["forget", "remove", "delete", "erase", "clear", "wipe", "drop", "get rid", "change", "update", "correct", "amend", "edit", "replace", "wrong", "not true", "no longer", "anymore", "moved"]
             .iter().any(|w| l.contains(w))
     });
-    let Some(m) = a.msgs.last_mut() else { return (vec![], vec![]) };
-    if m.role != "assistant" { return (vec![], vec![]); }
+    let Some(m) = a.msgs.last_mut() else { return (vec![], vec![], vec![]) };
+    if m.role != "assistant" { return (vec![], vec![], vec![]); }
     let (kept, facts) = memory::split_remember(&m.text);
     let (kept, drops) = memory::split_forget(&kept);
-    if facts.is_empty() && drops.is_empty() { return (vec![], vec![]); }
+    if facts.is_empty() && drops.is_empty() { return (vec![], vec![], vec![]); }
     m.text = kept;
     let mut list = memory_store::load(&mem_dir());
     let before = list.clone();
     // Old facts out first, then the new ones in: a correction's new fact often shares the words that remove the old.
-    // A query under three characters would match nearly everything, so it is ignored.
+    // Each line removes only the few memories it names; one that names many (or only says "that") removes nothing.
     let mut forgot: Vec<String> = vec![];
-    if asked { for q in drops.iter().filter(|q| q.chars().count() >= 3) { forgot.extend(memory::forget(&mut list, q)); } }
+    let mut broad: Vec<String> = vec![];
+    if asked {
+        for q in &drops {
+            match memory::forget_named(&mut list, q, Some(memory::MAX_FORGET)) {
+                Ok(gone) => forgot.extend(gone),
+                Err(memory::ForgetErr::TooMany(n)) => broad.push(format!("\u{201C}{q}\u{201D} matches {n} memories")),
+                Err(_) => {}
+            }
+        }
+    }
     let saved: Vec<String> = facts.iter().filter_map(|f| memory::add(&mut list, f).ok()).collect();
-    if (!saved.is_empty() || !forgot.is_empty()) && !memory_store::save(&mem_dir(), &list) { note("Couldn't save the memory file.".into()); return (vec![], vec![]); }
+    if (!saved.is_empty() || !forgot.is_empty()) && !memory_store::save(&mem_dir(), &list) { note("Couldn't save the memory file.".into()); return (vec![], vec![], vec![]); }
     if !forgot.is_empty() { a.mem_undo = Some(before); }
     render_keep();
-    (saved, forgot)
+    (saved, forgot, broad)
 }
 
 /// ChatGPT accounts can't all use every model, and Codex's own default may be one this account can't.
@@ -1250,13 +1267,24 @@ fn memory_command(cmd: memory::Cmd) {
     }
     let mut list = memory_store::load(&mem_dir());
     let before = list.clone();
+    let every = matches!(cmd, memory::Cmd::ForgetEvery(_));
     let done = match cmd {
         memory::Cmd::Manage | memory::Cmd::Tidy => return,
         memory::Cmd::Remember(f) => match memory::add(&mut list, &f) { Ok(f) => format!("Remembered: {f}"), Err(e) => return note(e) },
-        memory::Cmd::Forget(q) => {
-            let gone = memory::forget(&mut list, &q);
-            if gone.is_empty() { return note(if q.is_empty() { "Memory is already empty.".into() } else { format!("Nothing in memory matches \u{201C}{q}\u{201D}.") }); }
-            if q.is_empty() { format!("Forgot all {} memories", gone.len()) } else { format!("Forgot: {}", gone.join("; ")) }
+        // Everything, on an explicit "delete all memories".
+        memory::Cmd::Forget(q) | memory::Cmd::ForgetEvery(q) if q.is_empty() => {
+            let gone = memory::forget(&mut list, "");
+            if gone.is_empty() { return note("Memory is already empty.".into()); }
+            format!("Forgot all {} memories", gone.len())
+        }
+        memory::Cmd::Forget(q) | memory::Cmd::ForgetEvery(q) => {
+            // "everything about X" removes every match; a plain delete only the few it names.
+            match memory::forget_named(&mut list, &q, (!every).then_some(memory::MAX_FORGET)) {
+                Ok(gone) => format!("Forgot: {}", gone.join("; ")),
+                Err(memory::ForgetErr::NoMatch) => return note(format!("Nothing in memory matches \u{201C}{q}\u{201D}.")),
+                Err(memory::ForgetErr::Vague) => return note("Say which memory to remove in a few of its words, for example: remove Glide Studio from memories. Nothing was removed.".into()),
+                Err(memory::ForgetErr::TooMany(n)) => return note(format!("\u{201C}{q}\u{201D} matches {n} memories, so nothing was removed. Use more of its words, or to remove all {n}, type: remove everything about {q} from memories")),
+            }
         }
     };
     if !memory_store::save(&mem_dir(), &list) { return note("Couldn't save the memory file.".into()); }

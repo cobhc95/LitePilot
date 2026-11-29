@@ -125,6 +125,8 @@ fn icon(label: &str, slug: &str, muted: u32) -> (Ic, u32) {
     else if s.starts_with("muse-") { (Ic::Logo("meta"), 0xFB8200) }
     else if s.starts_with("claude-") { (Ic::Logo("claude"), 0x5777D9) }
     else if s.starts_with("gpt-oss") { (Ic::Logo("codex"), muted) }
+    // DeepSeek's whale in DeepSeek blue (#4D6BFE), whichever provider serves the model.
+    else if s.starts_with("deepseek") || s.contains("/deepseek") || l.starts_with("deepseek") { (Ic::Logo("deepseek"), 0xFE6B4D) }
     else if l.contains("luna") { (Ic::Glyph("\u{E708}"), 0x3DD3FF) }
     else if l.contains("terra") { (Ic::Earth, 0xEB6F1F) }
     else if l.contains("sol") { (Ic::Glyph("\u{E706}"), 0x24A5F5) }

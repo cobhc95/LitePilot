@@ -495,6 +495,30 @@ pub unsafe fn smooth_round(dc: HDC, r: &RECT, fill: Option<(u32, u32)>, border: 
     true
 }
 
+/// Anti-aliased strokes (each a polyline) and filled dots (x, y, radius), all in one color, with round ends
+/// and joins. Returns false without GDI+, so the caller can draw plain lines instead.
+pub unsafe fn smooth_lines(dc: HDC, strokes: &[Vec<[f32; 2]>], dots: &[(f32, f32, f32)], width: f32, color: u32) -> bool {
+    let Some(a) = api() else { return false };
+    let argb = (0xFFu32 << 24) | ((color & 255) << 16) | (color & 0xFF00) | ((color >> 16) & 255);
+    let mut g = std::ptr::null_mut();
+    if (a.graphics)(dc, &mut g) != 0 { return false; }
+    (a.smoothing)(g, 4);
+    let mut pen = std::ptr::null_mut();
+    (a.new_pen)(argb, width, 0, &mut pen);
+    (a.pen_caps)(pen, 2, 2, 0);
+    (a.pen_join)(pen, 2);
+    for s in strokes.iter().filter(|s| s.len() > 1) { (a.draw_lines)(g, pen, s.as_ptr(), s.len() as i32); }
+    (a.delete_pen)(pen);
+    if !dots.is_empty() {
+        let mut b = std::ptr::null_mut();
+        (a.solid_fill)(argb, &mut b);
+        for &(x, y, r) in dots { (a.fill_ellipse)(g, b, x - r, y - r, 2.0 * r, 2.0 * r); }
+        (a.delete_brush)(b);
+    }
+    (a.delete_graphics)(g);
+    true
+}
+
 /// A smooth, anti-aliased loading ring with a soft glow: a faint track and a comet whose tail fades,
 /// its head at `head_deg` (clockwise from 3 o'clock). Draws straight onto `dc` (no extra memory).
 /// Returns false if GDI+ isn't available, so the caller can draw its plain fallback.

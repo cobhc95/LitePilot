@@ -82,46 +82,71 @@ pub(super) fn mix_colors(x: u32, y: u32, t: f32) -> u32 {
     })
 }
 
-/// Draws the Claude spark, the ChatGPT knot, the Gemini sparkle, or the Meta loop, `size` px tall,
-/// left edge at `x`, centered on `cy`.
+/// Draws the Claude spark, the ChatGPT knot, the Gemini sparkle, the Meta loop, or the DeepSeek whale, `size` px tall,
+/// left edge at `x`, centered on `cy`. Anti-aliased; plain GDI lines if GDI+ is missing.
 pub unsafe fn draw_logo(dc: HDC, kind: &str, x: i32, cy: i32, size: i32, color: u32) {
-    let pen = CreatePen(PS_SOLID, 1.max(size / 9), color);
-    let old = SelectObject(dc, pen as _);
-    let (cx, r) = (x + size / 2, size as f32 / 2.0);
+    let (cx, cyf, r) = (x as f32 + size as f32 / 2.0, cy as f32, size as f32 / 2.0);
+    let p = |dx: f32, dy: f32| [cx + dx * r, cyf + dy * r];
+    let tau = std::f32::consts::TAU;
+    let mut strokes: Vec<Vec<[f32; 2]>> = vec![];
+    let mut dots: Vec<(f32, f32, f32)> = vec![];
     if kind == "meta" {
-        // The Meta AI loop: a lemniscate (infinity) curve, drawn as one closed polyline.
-        let a = r;
-        let pts: Vec<POINT> = (0..=64).map(|i| {
-            let t = i as f32 * std::f32::consts::TAU / 64.0;
+        // The Meta AI loop: a lemniscate (infinity) curve, drawn as one closed line.
+        strokes.push((0..=72).map(|i| {
+            let t = i as f32 * tau / 72.0;
             let (s, c) = (t.sin(), t.cos());
             let d = 1.0 + s * s;
-            POINT { x: cx + (a * c / d) as i32, y: cy + (a * s * c / d) as i32 }
-        }).collect();
-        Polyline(dc, pts.as_ptr(), pts.len() as i32);
+            p(c / d, s * c / d)
+        }).collect());
     } else if kind == "claude" {
         for k in 0..4 {
             let t = k as f32 * std::f32::consts::FRAC_PI_4;
-            let (dx, dy) = ((r * t.cos()) as i32, (r * t.sin()) as i32);
-            MoveToEx(dc, cx - dx, cy - dy, std::ptr::null_mut());
-            LineTo(dc, cx + dx, cy + dy);
+            strokes.push(vec![p(-t.cos(), -t.sin()), p(t.cos(), t.sin())]);
         }
     } else if kind == "gemini" {
         // A four-pointed sparkle.
-        let q = r * 0.2;
-        let pts = [(0.0, -r), (q, -q), (r, 0.0), (q, q), (0.0, r), (-q, q), (-r, 0.0), (-q, -q), (0.0, -r)];
-        let pts: Vec<POINT> = pts.iter().map(|&(dx, dy)| POINT { x: cx + dx as i32, y: cy + dy as i32 }).collect();
-        Polyline(dc, pts.as_ptr(), pts.len() as i32);
+        let q = 0.2;
+        strokes.push([(0.0, -1.0), (q, -q), (1.0, 0.0), (q, q), (0.0, 1.0), (-q, q), (-1.0, 0.0), (-q, -q), (0.0, -1.0)].iter().map(|&(a, b)| p(a, b)).collect());
+    } else if kind == "deepseek" {
+        // DeepSeek's whale: a rounded body open at the back, a raised tail fluke, and an eye.
+        let (bx, by, rx, ry) = (-0.15f32, 0.12f32, 0.8f32, 0.5f32);
+        let mut body: Vec<[f32; 2]> = (0..=48).map(|i| {
+            let t = (20.0 + 320.0 * i as f32 / 48.0).to_radians();
+            p(bx + rx * t.cos(), by + ry * t.sin())
+        }).collect();
+        // From the top of the open back, out to the fluke and back down to the bottom.
+        let (ec, es) = (20f32.to_radians().cos(), 20f32.to_radians().sin());
+        body.extend([p(0.74, -0.32), p(1.0, -0.55), p(0.92, -0.05), p(bx + rx * ec, by + ry * es)]);
+        strokes.push(body);
+        let e = p(-0.58, -0.02);
+        dots.push((e[0], e[1], (size as f32 / 14.0).max(0.9)));
     } else {
+        // The ChatGPT knot: three ellipses turned 60 degrees apart.
         for k in 0..3 {
             let rot = k as f32 * std::f32::consts::FRAC_PI_3;
-            let pts: Vec<POINT> = (0..=28).map(|i| {
-                let a = i as f32 * std::f32::consts::TAU / 28.0;
-                let (ex, ey) = (r * 0.42 * a.cos(), r * a.sin());
-                POINT { x: cx + (ex * rot.cos() - ey * rot.sin()) as i32, y: cy + (ex * rot.sin() + ey * rot.cos()) as i32 }
-            }).collect();
-            Polyline(dc, pts.as_ptr(), pts.len() as i32);
+            strokes.push((0..=36).map(|i| {
+                let a = i as f32 * tau / 36.0;
+                let (ex, ey) = (0.42 * a.cos(), a.sin());
+                p(ex * rot.cos() - ey * rot.sin(), ex * rot.sin() + ey * rot.cos())
+            }).collect());
         }
     }
+    let width = (size as f32 / 9.0).max(1.1);
+    if crate::windows::images::smooth_lines(dc, &strokes, &dots, width, color) { return; }
+    let pen = CreatePen(PS_SOLID, 1.max(size / 9), color);
+    let old = SelectObject(dc, pen as _);
+    for s in &strokes {
+        let pts: Vec<POINT> = s.iter().map(|q| POINT { x: q[0].round() as i32, y: q[1].round() as i32 }).collect();
+        Polyline(dc, pts.as_ptr(), pts.len() as i32);
+    }
+    let brush = CreateSolidBrush(color);
+    let ob = SelectObject(dc, brush as _);
+    for &(dx, dy, dr) in &dots {
+        let d = dr.ceil() as i32;
+        Ellipse(dc, dx as i32 - d, dy as i32 - d, dx as i32 + d + 1, dy as i32 + d + 1);
+    }
+    SelectObject(dc, ob);
+    DeleteObject(brush as _);
     SelectObject(dc, old);
     DeleteObject(pen as _);
 }
