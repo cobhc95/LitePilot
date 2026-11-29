@@ -1044,7 +1044,7 @@ pub(super) fn send_text(text: String) {
             mem += &memory_store::relevant_for(&mem_dir, mode, &mem_query);
             // The same save and delete lines as the sign-in accounts ([[remember: ...]], [[forget: ...]]); finish() acts on them.
             if mode != "off" { if !mem.trim().is_empty() { mem += "\n\n"; } mem += need::SAVE_RULE.trim_start(); }
-            if crate::core::fix::wanted(&last_user) { mem += crate::core::fix::RULE; }
+            mem += &api_extras(&last_user, mode);
             let (f, base) = crate::core::models::route(&data, &p.id, &p.model, f, &p.base_url);
             let effort = crate::core::models::effective_effort(&data, &p.id, &p.model, &p.effort);
             let r = build_request_with(f, &base, &p.model, &secrets::get(&p.id), &req_msgs, &att, &mem, &effort);
@@ -1147,6 +1147,28 @@ fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>, Vec<String>) {
     if !forgot.is_empty() { a.mem_undo = Some(before); }
     render_keep();
     (saved, forgot, broad)
+}
+
+/// What an API account's instructions get for this message, on top of memory: the fix rule for a PC problem, and
+/// the local date and time (as the sign-in accounts get it) for a question about time or a stated fact or event,
+/// so it is saved with its date.
+fn api_extras(last_user: &str, mode: &str) -> String {
+    let mut s = String::new();
+    if crate::core::fix::wanted(last_user) { s += crate::core::fix::RULE; }
+    if need::about_time(last_user) || (mode != "off" && need::states_fact(last_user)) { s += &super::turn_plan::now_line(); }
+    s
+}
+
+#[cfg(test)]
+mod api_extras_tests {
+    #[test]
+    fn api_accounts_get_the_time_when_asked() {
+        for m in ["What time is it", "what's the date today?", "how many days until Friday"] {
+            assert!(super::api_extras(m, "local").contains("Local date and time now"), "{m}");
+        }
+        assert!(!super::api_extras("write me a poem about the sea?", "local").contains("Local date"));
+        assert!(super::api_extras("my wifi keeps dropping, can you fix it?", "off").contains("[[fix:"));
+    }
 }
 
 /// ChatGPT accounts can't all use every model, and Codex's own default may be one this account can't.
