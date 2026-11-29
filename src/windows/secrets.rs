@@ -39,3 +39,19 @@ pub fn get(id: &str) -> String {
 pub fn delete(id: &str) {
     unsafe { CredDeleteW(target(id).as_ptr(), CRED_TYPE_GENERIC, 0); }
 }
+
+/// Another app's generic credential (by its full target name), for checking a sign-in it keeps there.
+pub fn other_exists(target: &str) -> bool {
+    unsafe {
+        let mut p: *mut CREDENTIALW = std::ptr::null_mut();
+        if CredReadW(w(target).as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) == 0 { return false; }
+        let ok = (*p).CredentialBlobSize > 0;
+        CredFree(p as _);
+        ok
+    }
+}
+
+/// Deletes another app's generic credential (by its full target name): signing out of that app for real.
+pub fn other_delete(target: &str) -> bool {
+    unsafe { CredDeleteW(w(target).as_ptr(), CRED_TYPE_GENERIC, 0) != 0 }
+}

@@ -180,18 +180,32 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
                 None => row(g("\u{E895}"), "Check for updates", &format!("You have LitePilot {}. Look for a newer version now", crate::core::VERSION), Kind::Run(Run::UpdateCheck)),
             },
         ],
-        Page::Subs => vec![
-            row(Icon::Chatgpt, "ChatGPT", if c.active == "codex" { "In use. Sign in with your plan" } else { "Sign in with your plan" }, Kind::Nav(Page::Login("codex"))),
-            row(Icon::Claude, "Claude", if c.active == "claude" { "In use. Sign in with your plan" } else { "Sign in with your plan" }, Kind::Nav(Page::Login("claude"))),
-            row(Icon::Gemini, "Gemini", if c.active == "gemini" { "In use. Sign in with your Google account" } else { "Sign in with your Google account" }, Kind::Nav(Page::Login("gemini"))),
-            row(Icon::Meta, "Meta", if c.active == "meta" { "In use. Sign in with your Meta account" } else { "Sign in with your Meta account" }, Kind::Nav(Page::Login("meta"))),
-            row(g("\u{E8D7}"), "API key", "OpenCode, DeepSeek, OpenAI, and others", Kind::Nav(Page::Api)),
-        ],
+        Page::Subs => {
+            // The line under each name says what you can do now; the badge on the right says signed in or not.
+            let sub = |k: &str, how: &str| match crate::windows::signin::status(k) {
+                Some(true) if c.active == k => "In use for chats".to_string(),
+                Some(true) => "Ready to use. Tab in the model menu switches to it".to_string(),
+                Some(false) => how.to_string(),
+                None => "Checking your sign-in\u{2026}".to_string(),
+            };
+            let apis: Vec<Profile> = api_profiles().into_iter().filter(crate::windows::signin::usable).collect();
+            let api_sub = if apis.is_empty() { "OpenCode, DeepSeek, OpenAI, and others".to_string() } else {
+                let names: Vec<String> = apis.iter().map(|p| if c.active == p.id { format!("{} (in use)", p.name) } else { p.name.clone() }).collect();
+                names.join(", ")
+            };
+            vec![
+                row(Icon::Chatgpt, "ChatGPT", &sub("codex", "Sign in with your plan"), Kind::Nav(Page::Login("codex"))),
+                row(Icon::Claude, "Claude", &sub("claude", "Sign in with your plan"), Kind::Nav(Page::Login("claude"))),
+                row(Icon::Gemini, "Gemini", &sub("gemini", "Sign in with your Google account"), Kind::Nav(Page::Login("gemini"))),
+                row(Icon::Meta, "Meta", &sub("meta", "Sign in with your Meta account"), Kind::Nav(Page::Login("meta"))),
+                row(g("\u{E8D7}"), "API key", &api_sub, Kind::Nav(Page::Api)),
+            ]
+        }
         Page::Login(k) => {
             let name = match k { "claude" => "Claude", "gemini" => "Gemini", "meta" => "Meta", _ => "ChatGPT" };
             let mut v = vec![row(g(if st.signed_in { "\u{E73E}" } else { "\u{E783}" }), if st.signed_in { "Signed in" } else { "Not signed in" }, &st.login_note, Kind::Info)];
             v.push(row(g("\u{E77B}"), &if st.signed_in { format!("Use {name} for chats") } else { format!("Sign in to {name}") }, if st.signed_in { "Chats will use this account" } else { "Opens your browser" }, Kind::Run(Run::SignIn)));
-            v.push(row(g("\u{E7E8}"), "Sign out", "", Kind::Run(Run::SignOut)));
+            if st.signed_in { v.push(row(g("\u{E7E8}"), "Sign out", "", Kind::Run(Run::SignOut))); }
             let tool = match k { "claude" => "Claude Code", "gemini" => "Antigravity CLI", "meta" => "Muse Code", _ => "Codex" };
             let note = if k == "gemini" {
                 "Uses your Google account through the official Antigravity CLI, which keeps your sign-in safe. The first time, it downloads once (about 250 MB of disk). It stays ready between messages; change that under Speed and memory use. Gemini decides for itself when to search the web. Google's terms limit third-party use of Antigravity sign-ins, so use it at your own risk. To sign out fully, type /logout in Antigravity."
@@ -427,6 +441,8 @@ pub(super) fn goto(st: &mut St, page: Page, sel_idx: usize) {
     st.status.clear();
     // Coming back from the models list keeps whatever was typed and not yet saved.
     if page == Page::Api && from != Page::Models { api_load(st); }
+    // The Accounts page shows who is signed in: check again each time it opens (WM_SIGNINS redraws it).
+    if page == Page::Subs { let a = app(); crate::windows::signin::refresh(&[a.settings as isize, a.hwnd as isize], true); }
     st.clear_armed = false;
     st.wipe_armed = None;
     st.engine_armed = false;

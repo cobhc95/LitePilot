@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "litepilot"
-version = "0.1.74"
+version = "0.1.76"
 edition = "2021"
 
 [[bin]]

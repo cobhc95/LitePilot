@@ -194,7 +194,8 @@ fn load_models() -> Vec<Row> {
     let active = a.cfg.active.clone();
     let mut v: Vec<Row> = vec![];
     // API accounts list what their key can use (found when the key was saved), but only the active one is shown.
-    for p in a.cfg.profiles.iter().filter(|p| p.is_login() || p.id == active) {
+    // Other logins' models show only while signed in.
+    for p in a.cfg.profiles.iter().filter(|p| p.id == active || (p.is_login() && super::signin::usable(p))) {
         if !p.is_login() { app::refresh_models_if_stale(p); }
         // Another account's Default means nothing out of context, so only real models are offered from it.
         let other = p.id != active;
@@ -257,8 +258,7 @@ impl Menu {
         let typing = !self.query.trim().is_empty();
         let mut items: Vec<Item> = hits.iter().map(|i| Item::Model(*i)).collect();
         items.push(Item::Effort);
-        if !typing
-            && app().cfg.profiles.len() > 1 { items.push(Item::Account); }
+        if !typing && other_account(false).is_some() { items.push(Item::Account); }
         self.items = items;
         self.cursor = if keep_current {
             let (cur, active) = (&app().cfg.active_profile().model, &app().cfg.active);
@@ -471,12 +471,23 @@ fn effort_zones(r: &RECT) -> (RECT, RECT, RECT) {
 
 fn in_rect(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 
+/// Lists the accounts again (after a sign-in check), if the menu is open.
+pub fn reload() {
+    if !is_open() { return; }
+    MENU.with_borrow_mut(|m| if let Some(m) = m { m.models = load_models(); m.refresh(true); });
+    redraw();
+}
+
+/// The next signed-in account Tab moves to, if any.
+fn other_account(back: bool) -> Option<String> {
+    let a = app();
+    crate::core::config::next_account(&a.cfg.profiles, &a.cfg.active, super::signin::usable, back)
+}
+
 fn switch_account(back: bool) {
     let a = app();
-    let n = a.cfg.profiles.len();
-    if n < 2 { return; }
-    let i = a.cfg.profiles.iter().position(|p| p.id == a.cfg.active).unwrap_or(0);
-    a.cfg.active = a.cfg.profiles[(i + if back { n - 1 } else { 1 }) % n].id.clone();
+    let Some(next) = other_account(back) else { return };
+    a.cfg.active = next;
     app::save_config();
     app::update_header();
     want_usage();

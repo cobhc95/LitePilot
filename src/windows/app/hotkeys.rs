@@ -23,42 +23,88 @@ pub(super) fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
     Some((mods, key?))
 }
 
-// Opt-in fallback only: observe the Copilot shortcut, pass all other keys on.
+// The Copilot key hook. It runs on a thread of its own that does nothing else, so a busy window never makes
+// Windows time it out (which drops keys, and on Windows 7 and later silently removes the hook).
+// What it does with each key is decided in core::copilot_key.
+use crate::core::copilot_key::{CopilotKeys, Verdict};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32};
+
+/// Marks keys LitePilot sends itself, so the hook lets them through.
+const OURS: usize = 0x4C50;
+/// An unassigned key: pressing it while Win is down tells Windows Win was used in a shortcut, so no Start.
+const MASK_VK: u16 = 0xE8;
+/// How often the hook is put in place again, in case Windows removed it (after sleep, or a stall).
+const REHOOK_MS: u32 = 30_000;
+
+static KEYS: std::sync::Mutex<CopilotKeys> = std::sync::Mutex::new(CopilotKeys::new());
+static HANDLE: AtomicBool = AtomicBool::new(false);
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+static THREAD: AtomicU32 = AtomicU32::new(0);
+
+unsafe fn send_keys(keys: &[(u16, u16, bool, bool)]) -> u32 {
+    let seq: Vec<INPUT> = keys.iter().map(|&(vk, scan, up, ext)| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT {
+        wVk: vk, wScan: scan, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 } | if ext { KEYEVENTF_EXTENDEDKEY } else { 0 }, time: 0, dwExtraInfo: OURS } } }).collect();
+    SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+}
+
 pub(super) unsafe extern "system" fn copilot_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    pub(super) static DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if code >= 0 {
         let k = &*(lp as *const KBDLLHOOKSTRUCT);
-        if k.vkCode == VK_F23 as u32 && k.dwExtraInfo != 0x4C50 {
-            let up = wp as u32 == WM_KEYUP || wp as u32 == WM_SYSKEYUP;
-            let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v as i32) < 0;
-            if up && DOWN.swap(false, Ordering::SeqCst) { return 1; }
-            if !up && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
-                if !DOWN.swap(true, Ordering::SeqCst) {
-                    PostMessageW(app().hwnd, WM_TOGGLE, 0, 0);
-                    // Prevent the Windows key release from opening Start.
-                    let key = |up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0xE8, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0x4C50 } } };
-                    let seq = [key(false), key(true)];
-                    SendInput(2, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32);
-                }
+        let up = wp as u32 == WM_KEYUP || wp as u32 == WM_SYSKEYUP;
+        let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v as i32) < 0;
+        let f23 = k.vkCode == VK_F23 as u32;
+        let (aw, ash) = if f23 && !up { (held(VK_LWIN) || held(VK_RWIN), held(VK_SHIFT)) } else { (false, false) };
+        let v = KEYS.lock().unwrap_or_else(|e| e.into_inner()).on_key(k.vkCode, up, k.dwExtraInfo == OURS, aw, ash, HANDLE.load(Ordering::SeqCst));
+        match v {
+            Verdict::Pass => {}
+            Verdict::Swallow => return 1,
+            Verdict::Toggle => {
+                PostMessageW(TARGET.load(Ordering::SeqCst) as HWND, WM_TOGGLE, 0, 0);
+                send_keys(&[(MASK_VK, 0, false, false), (MASK_VK, 0, true, false)]);
                 return 1;
+            }
+            Verdict::ReleaseWin(vk) => {
+                // Mask key, then the Win release itself, in that order. Only drop the real release once the
+                // replacement is on its way: a Win key stuck down is worse than Start opening.
+                if send_keys(&[(MASK_VK, 0, false, false), (MASK_VK, 0, true, false), (vk as u16, k.scanCode as u16, true, true)]) == 3 { return 1; }
             }
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wp, lp)
 }
 
-pub(super) fn copilot_hook(on: bool) -> bool {
-    pub(super) static HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-    unsafe {
-        let cur = HOOK.load(Ordering::SeqCst);
-        if !on {
-            if cur != 0 { UnhookWindowsHookEx(cur as _); HOOK.store(0, Ordering::SeqCst); }
-            return false;
+/// Starts, updates or stops the hook. `Some(true)`: the hook opens LitePilot (Windows owns the shortcut).
+/// `Some(false)`: a registered hotkey opens it and the hook only keeps Start shut. `None`: no hook.
+/// Returns whether the hook is in place.
+pub(super) fn copilot_hook(mode: Option<bool>) -> bool {
+    let Some(handle) = mode else {
+        let t = THREAD.swap(0, Ordering::SeqCst);
+        if t != 0 { unsafe { PostThreadMessageW(t, WM_QUIT, 0, 0); } }
+        return false;
+    };
+    HANDLE.store(handle, Ordering::SeqCst);
+    TARGET.store(app().hwnd as isize, Ordering::SeqCst);
+    if THREAD.load(Ordering::SeqCst) != 0 { return true; }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let install = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(copilot_proc), GetModuleHandleW(std::ptr::null()), 0);
+        let mut h = install();
+        let _ = tx.send((!h.is_null(), GetCurrentThreadId()));
+        if h.is_null() { return; }
+        SetTimer(std::ptr::null_mut(), 0, REHOOK_MS, None);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_TIMER {
+                // New hook first, then the old one off, so no key slips past in between.
+                let n = install();
+                if !n.is_null() { UnhookWindowsHookEx(h); h = n; }
+            }
         }
-        if cur != 0 { return true; }
-        let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(copilot_proc), GetModuleHandleW(std::ptr::null()), 0);
-        HOOK.store(h as isize, Ordering::SeqCst);
-        !h.is_null()
+        UnhookWindowsHookEx(h);
+    });
+    match rx.recv() {
+        Ok((true, tid)) => { THREAD.store(tid, Ordering::SeqCst); true }
+        _ => false,
     }
 }
 
@@ -69,14 +115,17 @@ pub fn apply_hotkeys() {
         UnregisterHotKey(a.hwnd, 1);
         UnregisterHotKey(a.hwnd, 2);
         UnregisterHotKey(a.hwnd, 3);
-        copilot_hook(false);
         match parse_hotkey(&a.cfg.hotkey) {
             Some((m, k)) if RegisterHotKey(a.hwnd, 1, m, k) != 0 => {}
             Some(_) => warn.push(format!("{} is already in use by another app.", a.cfg.hotkey)),
             None => warn.push(format!("\"{}\" isn't a valid shortcut. Try Alt+Space or Ctrl+Shift+K.", a.cfg.hotkey)),
         }
-        // The Copilot key normally arrives as Win+Shift+F23.
-        if a.cfg.copilot_key && RegisterHotKey(a.hwnd, 2, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, VK_F23 as u32) == 0 && !(a.cfg.copilot_hook_fallback && copilot_hook(true)) {
+        // The Copilot key normally arrives as Win+Shift+F23. When the shortcut registers, the hook only keeps
+        // Start from opening on the Win release; when Windows owns it, the hook (if allowed) opens LitePilot too.
+        let registered = a.cfg.copilot_key && RegisterHotKey(a.hwnd, 2, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, VK_F23 as u32) != 0;
+        let mode = if !a.cfg.copilot_key { None } else if registered { Some(false) } else if a.cfg.copilot_hook_fallback { Some(true) } else { None };
+        let hooked = copilot_hook(mode);
+        if a.cfg.copilot_key && !registered && !hooked {
             warn.push("Windows or another app owns the Copilot key. In Windows Settings > Personalization > Text input > Customize Copilot key on keyboard, try Search or Custom; availability varies and Windows may still reserve the key.".into());
         }
     }

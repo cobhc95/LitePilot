@@ -536,6 +536,14 @@ mod tests {
         assert!(o.matches("HYPERLINK").count() == 2);
     }
     #[test]
+    fn fix_cards_show_run_and_skip_links() {
+        let card = crate::core::fix::card(1, &crate::core::fix::Fix { command: "Clear-DnsClientCache".into(), what: "clears DNS".into() },
+            "https://litepilot.invalid/fix/run/17", "https://litepilot.invalid/fix/skip/17");
+        let o = r(&format!("Try this.{card}"));
+        assert!(o.contains("HYPERLINK \"https://litepilot.invalid/fix/run/17\"") && o.contains("HYPERLINK \"https://litepilot.invalid/fix/skip/17\""), "{o}");
+        assert!(o.contains("Clear-DnsClientCache"));
+    }
+    #[test]
     fn unsafe_links_are_not_clickable() {
         assert!(r("[x](https://a.b)").contains("HYPERLINK"));
         assert!(!r("[x](file:///c:/a.exe)").contains("HYPERLINK"));

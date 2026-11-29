@@ -57,7 +57,7 @@ pub(super) fn api_remove(st: &mut St) {
     a.cfg.profiles.retain(|x| x.id != p.id);
     secrets::delete(&p.id);
     crate::core::models::forget(&app().data, &p.id);
-    if a.cfg.active == p.id { a.cfg.active = a.cfg.profiles[0].id.clone(); }
+    if a.cfg.active == p.id { a.cfg.active = crate::core::config::fallback_account(&a.cfg.profiles, &p.id, crate::windows::signin::usable); }
     app::save_config();
     app::update_header();
     st.api_sel = 0;
@@ -206,9 +206,17 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
         Run::SignOut => {
             if let Page::Login(k) = st.page {
                 cli::sign_out(k);
-                st.signed_in = false;
-                st.login_note = "Signed out.".into();
-                st.status = "Signed out.".into();
+                let still = cli::is_signed_in(k);
+                crate::windows::signin::set(k, still);
+                st.signed_in = still;
+                let a = app();
+                // A signed-out account leaves the account lists; if chats were using it, they move to one that works.
+                st.login_note = if still { "Couldn't sign out. Try again, or sign out in the official app.".into() }
+                    else if crate::windows::signin::leave_if_active(&mut a.cfg, k) {
+                        app::save_config(); app::update_header();
+                        format!("Signed out. Chats now use {}.", a.cfg.active_profile().name)
+                    } else { "Signed out.".into() };
+                st.status = st.login_note.clone();
                 rebuild(st);
             }
         }
@@ -341,7 +349,9 @@ pub(super) fn start_signin(h: HWND, kind: &'static str, st: &mut St) {
     std::thread::spawn(move || {
         cli::sign_in(kind);
         // 2 = signed in just now, which also makes it the account chats use.
-        let code = if cli::is_signed_in(kind) { 2 } else { 0 };
+        let ok = cli::is_signed_in(kind);
+        crate::windows::signin::set(kind, ok);
+        let code = if ok { 2 } else { 0 };
         unsafe { PostMessageW(hv as HWND, WM_SIGNIN, code, kind.as_ptr() as isize); }
     });
 }
@@ -350,6 +360,7 @@ pub(super) fn check_signin(h: HWND, kind: &'static str) {
     let hv = h as usize;
     std::thread::spawn(move || {
         let ok = cli::is_signed_in(kind);
+        crate::windows::signin::set(kind, ok);
         // Only checks. Looking at this page must not change which account chats use.
         unsafe { PostMessageW(hv as HWND, WM_SIGNIN, ok as usize, kind.as_ptr() as isize); }
     });

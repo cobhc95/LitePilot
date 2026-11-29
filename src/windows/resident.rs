@@ -648,6 +648,14 @@ fn turn_muse(s: &mut Server, effort: &str, prompt: &str, media: &[PathBuf], cwd:
 #[allow(clippy::too_many_arguments)]
 pub fn run(kind: &str, model: &str, effort: &str, search: bool, memory: &str, engine: bool, turns: &[Msg], extra: &str, media: &[PathBuf], cwd: &Path, sink: &dyn Fn(Event)) {
     if super::cli::find(kind).is_none() { return sink(Event::Error("Not signed in yet. Open Settings and click Sign in.".into())); }
+    // A signed-out account never chats, not even through an engine still running with its old session. Known
+    // signed out is checked again with the official app first, so signing in elsewhere is picked up at once.
+    if super::signin::status(kind) == Some(false) {
+        if super::cli::is_signed_in(kind) { super::signin::set(kind, true); } else {
+            reset();
+            return sink(Event::Error("You're signed out of this account. To chat with it, open Settings, then Accounts, and sign in.".into()));
+        }
+    }
     let Some(last) = turns.last() else { return };
     let prev = &turns[..turns.len() - 1];
     let cfg = cfg_key(kind, model, effort, search, memory, engine);

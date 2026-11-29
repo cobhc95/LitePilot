@@ -515,7 +515,7 @@ pub fn split_remember(text: &str) -> (String, Vec<String>) { split_tag(text, "re
 /// on them when the user's own message asked to forget or delete something.
 pub fn split_forget(text: &str) -> (String, Vec<String>) { split_tag(text, "forget") }
 
-fn split_tag(text: &str, tag: &str) -> (String, Vec<String>) {
+pub(crate) fn split_tag(text: &str, tag: &str) -> (String, Vec<String>) {
     let open = format!("[[{tag}:");
     let mut kept: Vec<String> = Vec::new();
     let mut facts = Vec::new();

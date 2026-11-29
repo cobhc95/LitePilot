@@ -39,6 +39,17 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
         // Shortcuts also work when the window itself has focus (after clicking empty space, for example).
         WM_KEYDOWN | WM_SYSKEYDOWN if app().visible && on_key(wp as u16) => 0,
         WM_HOTKEY if wp == 3 => { show(); 0 }
+        // A sign-in check finished: an open model menu lists only the signed-in accounts.
+        super::super::signin::WM_SIGNINS => { chip_menu::reload(); 0 }
+        // A fix the user approved finished: its output goes to the assistant as the next message (or a note while a
+        // reply is still being written).
+        super::super::fix::WM_FIX_DONE => {
+            let (id, code, out) = *Box::from_raw(lp as *mut (u64, Option<i32>, String));
+            if let Some(m) = super::super::fix::finished(id, code, &out) {
+                if app().streaming { note(m); } else { send_text(m); }
+            }
+            0
+        }
         WM_HOTKEY | WM_TOGGLE => {
             // The shortcut hides the window only while you are in it. If it is open but behind another
             // program (keep on top off), the first press brings it forward instead of hiding it.

@@ -872,6 +872,8 @@ pub fn show() {
     let a = app();
     // Keep an API account's model list fresh in the background (does nothing for Claude and ChatGPT, or when it is recent).
     refresh_models_if_stale(&a.cfg.active_profile().clone());
+    // Which accounts are signed in, for the account lists (only when the last check is old).
+    super::signin::refresh(&[a.hwnd as isize, a.settings as isize], false);
     if a.visible { return unsafe {
         // Open but not focused: remember the window you came from, so hiding goes back there and not to
         // whatever was in front when LitePilot first opened.
@@ -965,6 +967,13 @@ fn send() {
     if let Some(cmd) = memory::parse_command(&typed) { return memory_command(cmd); }
     // Attached files are marked in the message after what was typed.
     let text = [typed, thumbs::take()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+    send_text(text);
+}
+
+/// Sends a message as the user's next one: what was typed, or LitePilot reporting a fix's output to the assistant.
+pub(super) fn send_text(text: String) {
+    let a = app();
+    if a.streaming { return; }
     let (last_user, att) = (text.clone(), a.data.join("attachments"));
     let user = Msg::new("user", text);
     let _ = history::append(&a.chat, &user);
@@ -1003,7 +1012,9 @@ fn send() {
             loop {
                 let plan = super::turn_plan::plan(&p.kind, mode, search, &chat, &req_msgs, &last_user, &mem_dir, asked.as_ref());
                 if super::resident::diag_on() { let _ = std::fs::write(data.join(super::diag::TURN_FILE), gen.to_string()); }
-                let extra = format!("{attached}{}", plan.extra);
+                // A message about a PC problem may get fixes proposed (core::fix), each run only once the user approves it.
+                let fix_rule = if crate::core::fix::wanted(&last_user) { crate::core::fix::RULE } else { "" };
+                let extra = format!("{attached}{}{fix_rule}", plan.extra);
                 // A reply that is only an escalation tag is held back and the message sent again with what was asked
                 // for, once per kind; a tag is never shown, a repeated one gets a plain answer instead.
                 let gate = super::turn_plan::Gate::new(true, &sink);
@@ -1021,6 +1032,9 @@ fn send() {
             // API accounts: standing facts while the list is small, otherwise only the related ones.
             let mut mem = memory_store::block_for(&mem_dir, mode);
             mem += &memory_store::relevant_for(&mem_dir, mode, &last_user);
+            // The same save and delete lines as the sign-in accounts ([[remember: ...]], [[forget: ...]]); finish() acts on them.
+            if mode != "off" { if !mem.trim().is_empty() { mem += "\n\n"; } mem += need::SAVE_RULE.trim_start(); }
+            if crate::core::fix::wanted(&last_user) { mem += crate::core::fix::RULE; }
             let (f, base) = crate::core::models::route(&data, &p.id, &p.model, f, &p.base_url);
             let effort = crate::core::models::effective_effort(&data, &p.id, &p.model, &p.effort);
             let r = build_request_with(f, &base, &p.model, &secrets::get(&p.id), &req_msgs, &att, &mem, &effort);
@@ -1057,6 +1071,12 @@ fn finish(a: &mut App) {
     unsafe { InvalidateRect(a.view, std::ptr::null(), 0); }
     if a.dirty { render_tail(); }
     let (saved, forgot) = save_memory_lines(a);
+    // Proposed fixes ([[fix: ...]]) become cards with Run / Skip links; nothing runs until the user clicks and confirms.
+    let first_fix = super::fix::next_number(&a.msgs[..a.msgs.len().saturating_sub(1)]);
+    if let Some(m) = a.msgs.last_mut().filter(|m| m.role == "assistant" && m.text.contains("[[fix:")) {
+        m.text = super::fix::take_from_reply(&m.text, first_fix);
+        render_keep();
+    }
     if let Some(m) = a.msgs.last() {
         if m.role == "assistant" && !m.text.is_empty() { let _ = history::append(&a.chat, m); }
     }
@@ -1068,7 +1088,7 @@ fn finish(a: &mut App) {
     let wanted = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| memory::wants_delete(&m.text));
     if !forgot.is_empty() { memory_changed(done.join(". ")); }
     else if !done.is_empty() { note(done.join(". ")); }
-    else if wanted && a.cfg.active_profile().is_login() {
+    else if wanted {
         note("Nothing was removed from memory, whatever the reply above says. To delete, type: remove <words> from memories (for example: remove Glide Studio from memories).".into());
     }
     // A stopped or failed reply ends the engine; have the next one ready before the next message.
@@ -1079,15 +1099,17 @@ fn finish(a: &mut App) {
     }
 }
 
-/// ChatGPT's save lines: the facts go into LitePilot's memory and the lines come out of the reply.
+/// Every account's save lines: the facts go into LitePilot's memory and the lines come out of the reply.
 /// Also the delete lines (`[[forget: words]]`), which count only when the user's own message asked to forget or
 /// delete something, so text from the web can't wipe memories. Returns the facts saved and the facts forgotten, for a note.
 fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>) {
     let p = a.cfg.active_profile().clone();
-    if !p.is_login() || memory::effective(&p.memory, true) == "off" { return (vec![], vec![]); }
+    if memory::effective(&p.memory, p.is_login()) == "off" { return (vec![], vec![]); }
     let asked = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| {
         let l = m.text.to_lowercase();
-        ["forget", "remove", "delete", "erase", "clear", "wipe", "drop", "get rid"].iter().any(|w| l.contains(w))
+        // Deleting, and changing a saved fact (old one out, corrected one in).
+        ["forget", "remove", "delete", "erase", "clear", "wipe", "drop", "get rid", "change", "update", "correct", "amend", "edit", "replace", "wrong", "not true", "no longer", "anymore", "moved"]
+            .iter().any(|w| l.contains(w))
     });
     let Some(m) = a.msgs.last_mut() else { return (vec![], vec![]) };
     if m.role != "assistant" { return (vec![], vec![]); }
@@ -1097,10 +1119,11 @@ fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>) {
     m.text = kept;
     let mut list = memory_store::load(&mem_dir());
     let before = list.clone();
-    let saved: Vec<String> = facts.iter().filter_map(|f| memory::add(&mut list, f).ok()).collect();
+    // Old facts out first, then the new ones in: a correction's new fact often shares the words that remove the old.
     // A query under three characters would match nearly everything, so it is ignored.
     let mut forgot: Vec<String> = vec![];
     if asked { for q in drops.iter().filter(|q| q.chars().count() >= 3) { forgot.extend(memory::forget(&mut list, q)); } }
+    let saved: Vec<String> = facts.iter().filter_map(|f| memory::add(&mut list, f).ok()).collect();
     if (!saved.is_empty() || !forgot.is_empty()) && !memory_store::save(&mem_dir(), &list) { note("Couldn't save the memory file.".into()); return (vec![], vec![]); }
     if !forgot.is_empty() { a.mem_undo = Some(before); }
     render_keep();
@@ -1397,8 +1420,9 @@ fn copy_last_reply() {
 
 pub fn next_profile() {
     let a = app();
-    let i = a.cfg.profiles.iter().position(|p| p.id == a.cfg.active).unwrap_or(0);
-    a.cfg.active = a.cfg.profiles[(i + 1) % a.cfg.profiles.len()].id.clone();
+    // Signed-out accounts are skipped; with no other signed-in account there is nothing to switch to.
+    let Some(next) = crate::core::config::next_account(&a.cfg.profiles, &a.cfg.active, super::signin::usable, false) else { return };
+    a.cfg.active = next;
     changed_profile();
 }
 
@@ -1449,6 +1473,16 @@ fn open_link(nm: *const ENLINK) {
         let tr = TEXTRANGEW { chrg: l.chrg, lpstrText: b.as_mut_ptr() };
         SendMessageW(a.view, EM_GETTEXTRANGE_, 0, &tr as *const _ as isize);
         let text = String::from_utf16_lossy(&b[..n]);
+        // Run / Skip on a proposed fix: never opened, handled here (the label maps to its address in the Markdown).
+        let fix_url = if super::fix::is_fix_link(&text) { Some(text.clone()) } else {
+            let needle = format!("[{text}](");
+            a.msgs.iter().rev().find_map(|m| { let i = m.text.find(&needle)? + needle.len(); Some(m.text[i..].split(')').next()?.to_string()) })
+                .filter(|u| super::fix::is_fix_link(u))
+        };
+        if let Some(u) = fix_url {
+            if let Some(msg) = super::fix::on_link(a.hwnd, &u) { note(msg); }
+            return;
+        }
         if code::is_copy_link(&text) {
             if code::lookup(&text).is_some_and(|b| copy_to_clipboard(&b)) {
                 set_text(a.header, "Copied");
@@ -1673,6 +1707,8 @@ pub fn run(show_now: bool) {
         apply_engine_settings();
         apply_taskbar();
         apply_hotkeys();
+        // Which accounts are signed in, so the account lists are right from the first menu.
+        super::signin::refresh(&[hwnd as isize], true);
         // First run greets with the sign-in choices; a taken shortcut needs attention too.
         let first_run = !a.data.join("config.json").exists();
         if first_run { save_config(); }

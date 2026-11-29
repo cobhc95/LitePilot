@@ -424,6 +424,11 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(h, std::ptr::null(), 0);
             0
         }
+        crate::windows::signin::WM_SIGNINS => {
+            with(|st| if st.page == Page::Subs { rebuild(st); });
+            InvalidateRect(h, std::ptr::null(), 0);
+            0
+        }
         WM_SIGNIN => {
             with(|st| {
                 if let Page::Login(k) = st.page {

@@ -44,6 +44,47 @@ pub(super) unsafe fn cap(dc: HDC, f: &Fonts, label: &str, right: i32, r: &RECT) 
     rc.left
 }
 
+/// Green for "signed in": darker on light themes so it stays readable.
+fn ok_green() -> u32 {
+    // COLORREF is 0x00BBGGRR.
+    if crate::core::config::is_dark(app().theme.bg) { 0x0078C85A } else { 0x00308A2E }
+}
+
+/// The Accounts page badge for a row: (label, signed in). None for rows without one.
+fn account_badge(k: Kind) -> Option<(String, bool)> {
+    use crate::windows::signin;
+    match k {
+        Kind::Nav(Page::Login(kind)) => Some(match signin::status(kind) {
+            Some(true) => ("Signed in".into(), true),
+            Some(false) => ("Not signed in".into(), false),
+            None => ("Checking\u{2026}".into(), false),
+        }),
+        Kind::Nav(Page::Api) => {
+            let n = api_profiles().iter().filter(|p| signin::usable(p)).count();
+            Some(if n == 0 { ("No key".into(), false) } else { (format!("{n} connected"), true) })
+        }
+        _ => None,
+    }
+}
+
+/// A rounded status badge ending at `right`: a filled green dot and green text when on, a hollow grey one
+/// when off. Returns its left edge.
+pub(super) unsafe fn badge(dc: HDC, f: &Fonts, label: &str, on: bool, right: i32, r: &RECT) -> i32 {
+    let a = app();
+    let col = if on { ok_green() } else { a.theme.muted };
+    let (dot, pad) = (s(8), s(10));
+    let bw = pad + dot + s(7) + text_w(dc, f.small, label) + pad + s(2);
+    let bh = s(24);
+    let top = (r.top + r.bottom - bh) / 2;
+    let rc = RECT { left: right - bw, top, right, bottom: top + bh };
+    let fill = if on { mix(a.theme.code, col, 16) } else { a.theme.code };
+    round(dc, &rc, fill, Some(if on { mix(a.theme.code, col, 55) } else { a.theme.bubble }), bh);
+    let dr = RECT { left: rc.left + pad, top: top + (bh - dot) / 2, right: rc.left + pad + dot, bottom: top + (bh - dot) / 2 + dot };
+    if on { round(dc, &dr, col, None, dot); } else { round(dc, &dr, fill, Some(col), dot); }
+    text(dc, f.small, label, RECT { left: dr.right + s(7), top: rc.top, right: rc.right - pad, bottom: rc.bottom }, if on { col } else { a.theme.muted }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    rc.left
+}
+
 pub(super) fn row_height(dc: HDC, f: &Fonts, r: &Row, width: i32) -> i32 {
     unsafe {
         match r.kind {
@@ -223,7 +264,11 @@ pub(super) unsafe fn paint(h: HWND, dc: HDC, st: &mut St) {
         let editing = st.edit.as_ref().filter(|(fd, _)| matches!(r.kind, Kind::Field(x) if x == *fd));
         let capturing = match (r.kind, st.capture) { (Kind::Field(Field::Hotkey), Some(Cap::Hotkey)) => true, (Kind::Key(i), Some(Cap::Key(j))) => i == j, _ => false };
         match r.kind {
-            Kind::Nav(_) | Kind::Jump(..) => { text(dc, f.icon, "\u{E76C}", RECT { left: rx - s(16), top: rr.top, right: rx, bottom: rr.bottom }, a.theme.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE); right = rx - s(20); }
+            Kind::Nav(_) | Kind::Jump(..) => {
+                text(dc, f.icon, "\u{E76C}", RECT { left: rx - s(16), top: rr.top, right: rx, bottom: rr.bottom }, a.theme.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                right = rx - s(20);
+                if st.page == Page::Subs { if let Some((label, on)) = account_badge(r.kind) { right = badge(dc, &f, &label, on, right - s(6), rr) - s(10); } }
+            }
             Kind::Toggle(t) => { toggle_switch(dc, toggle_on(t), rx, rr); right = rx - s(40); }
             Kind::ModelShow(i) => { toggle_switch(dc, model_shown(st, i), rx, rr); right = rx - s(40); }
             Kind::Pick(p) => {

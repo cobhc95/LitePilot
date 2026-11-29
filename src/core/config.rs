@@ -280,6 +280,21 @@ impl Config {
     }
 }
 
+/// The account after (or before, `back`) the active one, skipping accounts that are not signed in.
+/// None when no other signed-in account exists.
+pub fn next_account(profiles: &[Profile], active: &str, signed_in: impl Fn(&Profile) -> bool, back: bool) -> Option<String> {
+    let n = profiles.len();
+    let i = profiles.iter().position(|p| p.id == active).unwrap_or(0);
+    (1..n).map(|k| &profiles[if back { (i + n - k) % n } else { (i + k) % n }])
+        .find(|p| p.id != active && signed_in(p)).map(|p| p.id.clone())
+}
+
+/// The account chats should move to when `gone` stops being usable: the first signed-in one, else the first.
+pub fn fallback_account(profiles: &[Profile], gone: &str, signed_in: impl Fn(&Profile) -> bool) -> String {
+    profiles.iter().find(|p| p.id != gone && signed_in(p)).or_else(|| profiles.iter().find(|p| p.id != gone)).or(profiles.first())
+        .map_or_else(String::new, |p| p.id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +318,20 @@ mod tests {
         assert_eq!(c.palette_colors().unwrap().bg, 0x18261F);
         c.palette = String::new();
         assert!(c.palette_colors().is_none());
+    }
+    #[test]
+    fn account_cycle_skips_signed_out_accounts() {
+        let ps = Config::default().profiles; // claude, codex, gemini, meta
+        let only = |ids: &'static [&'static str]| move |p: &Profile| ids.contains(&p.id.as_str());
+        assert_eq!(next_account(&ps, "claude", only(&["claude", "meta"]), false).as_deref(), Some("meta"));
+        assert_eq!(next_account(&ps, "meta", only(&["claude", "meta"]), false).as_deref(), Some("claude"));
+        assert_eq!(next_account(&ps, "claude", only(&["claude", "gemini", "meta"]), true).as_deref(), Some("meta"));
+        // Nobody else signed in: nowhere to go.
+        assert_eq!(next_account(&ps, "claude", only(&["claude"]), false), None);
+        // The active account itself signed out still moves on to a signed-in one.
+        assert_eq!(next_account(&ps, "claude", only(&["gemini"]), false).as_deref(), Some("gemini"));
+        assert_eq!(fallback_account(&ps, "claude", only(&["meta"])), "meta");
+        assert_eq!(fallback_account(&ps, "claude", only(&[])), "codex");
     }
     #[test]
     fn copilot_defaults_on_and_explicit_opt_out_persists() {

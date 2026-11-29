@@ -275,7 +275,8 @@ fn gemini_sign_in() {
     if is_signed_in("gemini") { return; }
     let Some(exe) = find_agy() else { return };
     let ok = std::process::Command::new(exe).args(["acp", "--login"]).creation_flags(0x10).status().is_ok_and(|s| s.success());
-    if ok { mark_gemini_signed_in(); }
+    // Only a sign-in Google really completed counts.
+    if ok && super::secrets::other_exists(AGY_CRED) { mark_gemini_signed_in(); }
 }
 
 pub fn find(kind: &str) -> Option<PathBuf> {
@@ -425,8 +426,20 @@ pub fn install_url(kind: &str) -> &'static str {
     }
 }
 
+/// Where Antigravity keeps its Google sign-in (Windows Credential Manager, generic). `/logout` deletes it.
+const AGY_CRED: &str = "gemini:antigravity";
+
+/// Codex's own sign-in file (CODEX_HOME, else ~/.codex).
+fn codex_auth_file() -> PathBuf {
+    match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        Some(h) => PathBuf::from(h).join("auth.json"),
+        None => env_path("USERPROFILE", r".codex\auth.json"),
+    }
+}
+
 pub fn is_signed_in(kind: &str) -> bool {
-    if kind == "gemini" { return find(kind).is_some() && agy_marker().is_file(); }
+    // Gemini counts only while LitePilot was signed in to it (the marker) and Google's sign-in really exists.
+    if kind == "gemini" { return find(kind).is_some() && agy_marker().is_file() && super::secrets::other_exists(AGY_CRED); }
     // Muse has no status command: the sign-in is the file the CLI writes on `muse login` (removed on logout).
     if kind == "meta" { return find(kind).is_some() && muse_auth_file().metadata().is_ok_and(|m| m.is_file() && m.len() > 0); }
     let Some(exe) = find(kind) else { return false };
@@ -469,16 +482,28 @@ pub fn sign_in(kind: &str) {
     if fetched { let _ = std::fs::remove_file(&script_file); }
 }
 
+/// Signs out for real: the running chat engine (which holds its session in memory) is ended first, then the
+/// official sign-out runs, and if that left the sign-in behind, the file or credential holding it is removed.
 pub fn sign_out(kind: &str) {
+    super::resident::reset();
+    super::resident::stop();
     if kind == "gemini" {
-        // Antigravity has no sign-out command outside its own prompt (`/logout`); this makes LitePilot stop using it.
+        // Antigravity has no sign-out command outside its own prompt; `/logout` there deletes this credential.
         let _ = std::fs::remove_file(agy_marker());
+        super::secrets::other_delete(AGY_CRED);
         return;
     }
     if let Some(exe) = find(kind) {
         let mut c = hidden(exe.to_str().unwrap_or_default());
         if kind == "claude" { c.args(["auth", "logout"]); } else { c.arg("logout"); }
         let _ = c.output();
+    }
+    if is_signed_in(kind) {
+        match kind {
+            "meta" => { let _ = std::fs::remove_file(muse_auth_file()); }
+            "codex" => { let _ = std::fs::remove_file(codex_auth_file()); }
+            _ => {}
+        }
     }
 }
 
