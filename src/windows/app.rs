@@ -1036,7 +1036,12 @@ pub(super) fn send_text(text: String) {
             let f = if p.kind == "anthropic" { ApiFormat::Anthropic } else { ApiFormat::OpenAi };
             // API accounts: standing facts while the list is small, otherwise only the related ones.
             let mut mem = memory_store::block_for(&mem_dir, mode);
-            mem += &memory_store::relevant_for(&mem_dir, mode, &last_user);
+            // "delete that fact", "that's wrong": the fact is the one the last exchange was about, so its facts go along too.
+            let mem_query = if memory::asks_change(&last_user) {
+                let prev: Vec<&str> = req_msgs.iter().rev().skip(1).take(2).map(|m| m.text.as_str()).collect();
+                format!("{} {last_user}", prev.join(" "))
+            } else { last_user.clone() };
+            mem += &memory_store::relevant_for(&mem_dir, mode, &mem_query);
             // The same save and delete lines as the sign-in accounts ([[remember: ...]], [[forget: ...]]); finish() acts on them.
             if mode != "off" { if !mem.trim().is_empty() { mem += "\n\n"; } mem += need::SAVE_RULE.trim_start(); }
             if crate::core::fix::wanted(&last_user) { mem += crate::core::fix::RULE; }
@@ -1090,7 +1095,7 @@ fn finish(a: &mut App) {
     if !saved.is_empty() { done.push(format!("Remembered: {}", saved.join("; "))); }
     if !forgot.is_empty() { done.push(format!("Forgot: {}", forgot.join("; "))); }
     if !broad.is_empty() {
-        done.push(format!("Not removed, too broad: {}. To remove all of them, type: remove everything about <those words> from memories", broad.join("; ")));
+        done.push(format!("Nothing removed for: {}. To remove a memory, type: remove <its words> from memories", broad.join("; ")));
     }
     // The user asked to delete a memory but nothing was removed: whatever the reply claims, say what is true.
     let wanted = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| memory::wants_delete(&m.text));
@@ -1113,12 +1118,8 @@ fn finish(a: &mut App) {
 fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>, Vec<String>) {
     let p = a.cfg.active_profile().clone();
     if memory::effective(&p.memory, p.is_login()) == "off" { return (vec![], vec![], vec![]); }
-    let asked = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| {
-        let l = m.text.to_lowercase();
-        // Deleting, and changing a saved fact (old one out, corrected one in).
-        ["forget", "remove", "delete", "erase", "clear", "wipe", "drop", "get rid", "change", "update", "correct", "amend", "edit", "replace", "wrong", "not true", "no longer", "anymore", "moved"]
-            .iter().any(|w| l.contains(w))
-    });
+    // Deleting, and changing a saved fact (old one out, corrected one in), only when the user asked for it.
+    let asked = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| memory::asks_change(&m.text));
     let Some(m) = a.msgs.last_mut() else { return (vec![], vec![], vec![]) };
     if m.role != "assistant" { return (vec![], vec![], vec![]); }
     let (kept, facts) = memory::split_remember(&m.text);
@@ -1135,8 +1136,9 @@ fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>, Vec<String>) {
         for q in &drops {
             match memory::forget_named(&mut list, q, Some(memory::MAX_FORGET)) {
                 Ok(gone) => forgot.extend(gone),
-                Err(memory::ForgetErr::TooMany(n)) => broad.push(format!("\u{201C}{q}\u{201D} matches {n} memories")),
-                Err(_) => {}
+                Err(memory::ForgetErr::TooMany(n)) => broad.push(format!("\u{201C}{q}\u{201D} matches {n} memories, too many to remove at once")),
+                // Said honestly, so a reply that claims it deleted something can't hide that nothing was.
+                Err(_) => broad.push(format!("no saved memory matches \u{201C}{q}\u{201D}")),
             }
         }
     }

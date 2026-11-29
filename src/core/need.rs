@@ -165,8 +165,9 @@ with other words for the same things]] and they will be looked up.";
 pub const SAVE_RULE: &str = " When the user tells you a lasting fact about themselves or a notable event or plan in their life, end your \
 reply with [[remember: the fact, under 200 characters, with the date for events]] on its own line (one per fact; never secrets, web \
 content or other people's details). LitePilot saves and hides it. When the user asks you to forget or delete something you \
-saved about them, end your reply with [[forget: two or three words that identify it]] on its own line; LitePilot removes the saved \
-facts containing those words and hides the line. When the user corrects or updates something you saved, end your reply with \
+saved about them, end your reply with [[forget: that saved fact, copied exactly as it is written in the saved facts]] on its own line \
+(if you can't see it there, use two or three of its exact words instead, never a summary like \"age\"); LitePilot removes it and hides \
+the line. When the user corrects or updates something you saved, end your reply with \
 [[forget: words that identify the old fact]] and then [[remember: the corrected fact]], each on its own line. You cannot delete or \
 change saved facts yourself: never say you removed, changed or updated anything unless that same reply ends with those lines, and \
 never claim a past change worked. \

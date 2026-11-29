@@ -108,7 +108,15 @@ fn parse_delete(text: &str) -> Option<Cmd> {
 /// couldn't be turned into a command. Used to say so when nothing was removed.
 pub fn wants_delete(text: &str) -> bool {
     let l = text.to_lowercase();
-    ["remove", "delete", "erase", "forget", "wipe", "get rid of", "clear"].iter().any(|w| l.contains(w)) && names_memory(&l)
+    ["remove", "delete", "erase", "forget", "wipe", "get rid of", "clear"].iter().any(|w| l.contains(w)) && (names_memory(&l) || l.contains("fact"))
+}
+
+/// The message asks to delete or change something (a saved fact among them): "delete that fact", "that's wrong",
+/// "I no longer live there". Only then may a reply's [[forget:]] lines remove anything.
+pub fn asks_change(text: &str) -> bool {
+    let l = text.to_lowercase();
+    ["forget", "remove", "delete", "erase", "clear", "wipe", "drop", "get rid", "change", "update", "correct", "amend", "edit", "replace",
+        "wrong", "not true", "no longer", "anymore", "moved"].iter().any(|w| l.contains(w))
 }
 
 /// "remember that X", "remember: X", "forget that X", "forget about X", "forget: X", "remove X from memories",
@@ -635,6 +643,7 @@ mod tests {
         assert_eq!(parse_command("can you forget it?"), None);
         assert_eq!(parse_command("is it done now?"), None);
         assert!(wants_delete("please remove it from my saved memories") && !wants_delete("can you double check"));
+        assert!(wants_delete("delete that fact") && asks_change("delete that fact") && !asks_change("how old am i"));
         assert_eq!(parse_command("remember that a\nand b"), None);
         // Words that only point back go to the assistant, which knows what they mean.
         for t in ["remove that from memory", "delete this from my memories", "remove the last one from memory", "forget about that",
