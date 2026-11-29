@@ -55,7 +55,7 @@ const CLOSE_STEPS: [u32; 14] = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180
 enum Page { Home, Subs, Login(&'static str), Api, Models, Startup, Appearance, Keys, Memory, ChatMem, ManageMem, Tidy, ImpExp, Limits, Data, Backup }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Icon { G(&'static str), Chatgpt, Claude, Gemini, Meta }
+enum Icon { G(&'static str), Chatgpt, Claude, Gemini, Meta, Deepseek }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tog { Share, Copilot, CopilotHook, Autostart, Blur, Taskbar, Web, Wrap, Mic, OnTop, Trim, Close, Warm, TidyOn, TidyAuto, Updates, Arrows }
@@ -417,6 +417,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         api_load(st);
                         format!("Saved. Found {} models. Pick one from the model menu.", ids.len())
                     }
+                    // The usual causes in plain words (the line is short, so a raw error gets cut off).
+                    Err(e) if e.starts_with("HTTP 401") || e.starts_with("HTTP 403") => "Saved, but the provider refused the key. Check it's a key for this provider.".into(),
+                    Err(e) if e.starts_with("HTTP 404") => "Saved, but there's no model list at that address. Check the address.".into(),
                     Err(e) => format!("Saved, but couldn't list models: {e}"),
                 };
                 rebuild(st);

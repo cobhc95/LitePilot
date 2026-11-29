@@ -155,7 +155,8 @@ pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn F
                 lines.feed(&buf[..n as usize], |l| {
                     if finished { return; }
                     if let Some(d) = l.strip_prefix("data:") {
-                        if let Some(e) = parse_sse(f, d) {
+                        for e in parse_sse_all(f, d) {
+                            if finished { break; }
                             finished = matches!(e, Event::Done | Event::Error(_));
                             sink(e);
                         }

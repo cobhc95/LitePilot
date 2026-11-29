@@ -122,7 +122,7 @@ fn icon(label: &str, slug: &str, muted: u32) -> (Ic, u32) {
     if l == "default" { (Ic::Glyph("\u{E9F5}"), muted) }
     else if s.contains("orchestrator") { (Ic::Glyph("\u{E902}"), gem) }
     else if s.starts_with("gemini-") { (Ic::Logo("gemini"), gem) }
-    else if s.starts_with("muse-") { (Ic::Logo("meta"), 0xFB8200) }
+    else if s.starts_with("muse-") || s.starts_with("llama") || s.contains("/llama") || l.starts_with("llama") { (Ic::Logo("meta"), 0xFB8200) }
     else if s.starts_with("claude-") { (Ic::Logo("claude"), 0x5777D9) }
     else if s.starts_with("gpt-oss") { (Ic::Logo("codex"), muted) }
     // DeepSeek's whale in DeepSeek blue (#4D6BFE), whichever provider serves the model.
@@ -209,7 +209,11 @@ fn load_models() -> Vec<Row> {
         } else {
             // API models keep the provider's own names, grouped by maker (unknown makers last, under "Other").
             let ms = app::api_models(p);
-            v.extend(ms.into_iter().map(|m| (m.name, m.id, "", p.id.clone(), m.vendor)));
+            // Muse models get the same names as on the Meta sign-in account ("Spark 1.3 Contributor").
+            v.extend(ms.into_iter().map(|m| {
+                let name = if m.id.starts_with("muse-") && m.name == m.id { super::cli::muse_label(&m.id) } else { m.name };
+                (name, m.id, "", p.id.clone(), m.vendor)
+            }));
         }
     }
     v.sort_by_key(|m| (m.3 != active, if m.4.is_empty() && app().cfg.profiles.iter().any(|p| p.id == m.3 && p.is_login()) { rank(&m.0) } else { 0 }));

@@ -23,6 +23,9 @@ pub const PRESETS: &[(&str, &str, &str)] = &[
     ("Custom", "openai", ""),
     ("OpenAI", "openai", "https://api.openai.com/v1"),
     ("DeepSeek", "openai", "https://api.deepseek.com/v1"),
+    // Meta's own API (the Muse models: Spark, Wonder, Contributor...), and its Llama API.
+    ("Meta", "openai", "https://api.meta.ai/v1"),
+    ("Meta Llama", "openai", "https://api.llama.com/compat/v1"),
     ("OpenCode Zen", "openai", "https://opencode.ai/zen/v1"),
     ("OpenRouter", "openai", "https://openrouter.ai/api/v1"),
     ("Ollama (local)", "openai", "http://localhost:11434/v1"),

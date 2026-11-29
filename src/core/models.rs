@@ -70,7 +70,9 @@ pub fn parse(body: &str, format: ApiFormat, base: &str) -> Vec<Found> {
     let mut out: Vec<Found> = vec![];
     for m in items {
         let Some(id) = m["id"].as_str().or_else(|| m["name"].as_str()).filter(|s| !s.is_empty()) else { continue };
-        if m["type"].as_str().is_some_and(|t| t != "chat") { continue; }
+        // Only what clearly isn't a chat model is left out; providers name the chat type differently ("chat", "model", "llm").
+        let kind = m["type"].as_str().unwrap_or("").to_ascii_lowercase();
+        if ["embed", "image", "audio", "moderation", "rerank", "speech", "tts", "transcri"].iter().any(|k| kind.contains(k)) { continue; }
         let (f, b) = match m["api"].as_object() {
             Some(api) => {
                 if let Some(u) = api.get("chat-completions").and_then(|a| a["base_url"].as_str()) { (ApiFormat::OpenAi, u) }

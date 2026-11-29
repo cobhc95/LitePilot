@@ -219,7 +219,11 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             v
         }
         Page::Api => {
-            let mut v = vec![row(g(pick_meta(Pick::Provider).0), "Provider", "", Kind::Pick(Pick::Provider))];
+            // The provider's own mark when it has one (Meta's is the same as the Meta sign-in account's).
+            let url = st.api[1].to_lowercase();
+            let icon = if url.contains("meta.ai") || url.contains("llama.com") { Icon::Meta } else if url.contains("deepseek.com") { Icon::Deepseek }
+                else if url.contains("api.anthropic.com") { Icon::Claude } else if url.contains("api.openai.com") { Icon::Chatgpt } else { g(pick_meta(Pick::Provider).0) };
+            let mut v = vec![row(icon, "Provider", "", Kind::Pick(Pick::Provider))];
             for f in [Field::ApiName, Field::ApiUrl, Field::ApiModel, Field::ApiKey] { let m = field_meta(f); v.push(row(g(m.0), &m.1, "", Kind::Field(f))); }
             v.push(row(g("\u{E74E}"), "Save and use this provider", "", Kind::Run(Run::ApiSave)));
             if let Some(p) = api_profiles().get(st.api_sel) {

@@ -14,6 +14,11 @@ pub enum Event {
     Tokens(u64),
     Done,
     Error(String),
+    /// A piece of a tool call the model is making (API accounts): which call, and any of its id, name and
+    /// argument text that arrived. The pieces of one call share its index.
+    ToolDelta { index: usize, id: String, name: String, args: String },
+    /// The model's reasoning text, kept only to send back with its tool calls (some models require it).
+    Reasoning(String),
 }
 
 /// Gemini CLI's ACP `session/update` notifications: the reply's text, and what it is busy with.
@@ -52,6 +57,64 @@ fn chat_msgs(f: ApiFormat, msgs: &[Msg], att: &std::path::Path) -> Vec<Value> {
         .collect();
     v.reverse();
     v
+}
+
+/// Like `build_request_with`, plus tools (`Value::Null` for none) and the tool turns of this reply so far
+/// (the model's calls and their results, already in this format), which go after the chat.
+#[allow(clippy::too_many_arguments)]
+/// `no_more`: the tools stay listed (the earlier calls need them) but the model must answer now.
+pub fn build_request_tools(f: ApiFormat, base: &str, model: &str, key: &str, msgs: &[Msg], att: &std::path::Path, system: &str, effort: &str, tools: &Value, after: &[Value], no_more: bool) -> HttpRequest {
+    let mut r = build_request_with(f, base, model, key, msgs, att, system, effort);
+    if tools.is_null() && after.is_empty() { return r; }
+    let Ok(mut body) = serde_json::from_str::<Value>(&r.body) else { return r };
+    let list = if f == ApiFormat::Responses { "input" } else { "messages" };
+    if let Some(a) = body[list].as_array_mut() { a.extend(after.iter().cloned()); }
+    if !tools.is_null() {
+        body["tools"] = tools.clone();
+        if no_more { body["tool_choice"] = if f == ApiFormat::Anthropic { json!({"type": "none"}) } else { "none".into() }; }
+    }
+    r.body = body.to_string();
+    r
+}
+
+/// Every event in one `data:` SSE line: like `parse_sse`, but a line can carry several tool-call pieces.
+pub fn parse_sse_all(f: ApiFormat, data: &str) -> Vec<Event> {
+    let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { return parse_sse(f, data).into_iter().collect() };
+    let piece = |index: usize, id: &Value, name: &Value, args: &Value| Event::ToolDelta {
+        index, id: id.as_str().unwrap_or("").into(), name: name.as_str().unwrap_or("").into(), args: args.as_str().unwrap_or("").into(),
+    };
+    match f {
+        ApiFormat::OpenAi => {
+            let d = &v["choices"][0]["delta"];
+            let mut out: Vec<Event> = vec![];
+            if let Some(r) = d["reasoning_content"].as_str().filter(|r| !r.is_empty()) { out.push(Event::Reasoning(r.into())); }
+            if let Some(calls) = d["tool_calls"].as_array() {
+                for (i, c) in calls.iter().enumerate() {
+                    out.push(piece(c["index"].as_u64().map_or(i, |x| x as usize), &c["id"], &c["function"]["name"], &c["function"]["arguments"]));
+                }
+            }
+            if out.is_empty() { return parse_sse(f, data).into_iter().collect(); }
+            out.extend(parse_sse(f, data).filter(|e| matches!(e, Event::Text(_))));
+            out
+        }
+        ApiFormat::Anthropic => match v["type"].as_str() {
+            Some("content_block_start") if v["content_block"]["type"] == "tool_use" => {
+                let b = &v["content_block"];
+                vec![Event::Status(tool_status(b["name"].as_str().unwrap_or(""))), piece(v["index"].as_u64().unwrap_or(0) as usize, &b["id"], &b["name"], &Value::Null)]
+            }
+            Some("content_block_delta") if v["delta"]["type"] == "input_json_delta" =>
+                vec![piece(v["index"].as_u64().unwrap_or(0) as usize, &Value::Null, &Value::Null, &v["delta"]["partial_json"])],
+            _ => parse_sse(f, data).into_iter().collect(),
+        },
+        ApiFormat::Responses => match v["type"].as_str() {
+            Some("response.output_item.added") if v["item"]["type"] == "function_call" => {
+                let it = &v["item"];
+                vec![piece(v["output_index"].as_u64().unwrap_or(0) as usize, &it["call_id"], &it["name"], &it["arguments"])]
+            }
+            Some("response.function_call_arguments.delta") => vec![piece(v["output_index"].as_u64().unwrap_or(0) as usize, &Value::Null, &Value::Null, &v["delta"])],
+            _ => parse_sse(f, data).into_iter().collect(),
+        },
+    }
 }
 
 /// `system` is standing instructions (the user's Local memory); empty sends none, as before.
@@ -110,7 +173,9 @@ pub fn parse_sse(f: ApiFormat, data: &str) -> Option<Event> {
         ApiFormat::OpenAi => {
             // This message's own tokens: the conversation re-read from the cache is left out.
             if let Some(n) = v["usage"]["total_tokens"].as_u64() {
-                return Some(Event::Tokens(n.saturating_sub(v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0))));
+                // DeepSeek names the cached part prompt_cache_hit_tokens.
+                let cached = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().or(v["usage"]["prompt_cache_hit_tokens"].as_u64()).unwrap_or(0);
+                return Some(Event::Tokens(n.saturating_sub(cached)));
             }
             let t = v["choices"][0]["delta"]["content"].as_str()?;
             (!t.is_empty()).then(|| Event::Text(t.to_string()))
@@ -296,6 +361,44 @@ mod tests {
         assert_eq!(parse_sse(ApiFormat::Responses, r#"{"type":"response.created"}"#), None);
     }
     #[test]
+    fn tool_calls_stream_in_every_format() {
+        let o = parse_sse_all(ApiFormat::OpenAi, r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"web_search","arguments":""}}]}}]}"#);
+        assert_eq!(o, vec![Event::ToolDelta { index: 0, id: "c1".into(), name: "web_search".into(), args: String::new() }]);
+        let o = parse_sse_all(ApiFormat::OpenAi, r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q"}}]}}]}"#);
+        assert_eq!(o, vec![Event::ToolDelta { index: 0, id: String::new(), name: String::new(), args: "{\"q".into() }]);
+        assert_eq!(parse_sse_all(ApiFormat::OpenAi, r#"{"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#), vec![Event::Reasoning("hmm".into())]);
+        assert_eq!(parse_sse_all(ApiFormat::OpenAi, r#"{"choices":[{"delta":{"content":"Hi"}}]}"#), vec![Event::Text("Hi".into())]);
+        let a = parse_sse_all(ApiFormat::Anthropic, r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu1","name":"place_info","input":{}}}"#);
+        assert_eq!(a[1], Event::ToolDelta { index: 1, id: "tu1".into(), name: "place_info".into(), args: String::new() });
+        let a = parse_sse_all(ApiFormat::Anthropic, r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}"#);
+        assert_eq!(a, vec![Event::ToolDelta { index: 1, id: String::new(), name: String::new(), args: "{\"query\":".into() }]);
+        let r = parse_sse_all(ApiFormat::Responses, r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"fc1","name":"pc_sys","arguments":""}}"#);
+        assert_eq!(r, vec![Event::ToolDelta { index: 2, id: "fc1".into(), name: "pc_sys".into(), args: String::new() }]);
+        let r = parse_sse_all(ApiFormat::Responses, r#"{"type":"response.function_call_arguments.delta","output_index":2,"delta":"{}"}"#);
+        assert_eq!(r, vec![Event::ToolDelta { index: 2, id: String::new(), name: String::new(), args: "{}".into() }]);
+    }
+
+    #[test]
+    fn tools_and_tool_turns_go_in_the_request() {
+        let msgs = vec![Msg::new("user", "hi")];
+        let att = std::path::Path::new(".");
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "web_search"}}]);
+        let after = vec![serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "r"})];
+        let r = build_request_tools(ApiFormat::OpenAi, "https://x/v1", "m", "k", &msgs, att, "sys", "", &tools, &after, false);
+        let b: Value = serde_json::from_str(&r.body).unwrap();
+        assert!(b.get("tool_choice").is_none());
+        let last = build_request_tools(ApiFormat::Anthropic, "https://x/v1", "m", "k", &msgs, att, "", "", &tools, &[], true);
+        assert_eq!(serde_json::from_str::<Value>(&last.body).unwrap()["tool_choice"]["type"], "none");
+        assert_eq!(b["tools"][0]["function"]["name"], "web_search");
+        assert_eq!(b["messages"][2]["tool_call_id"], "c1");
+        assert_eq!(b["messages"][0]["role"], "system");
+        let plain = build_request_tools(ApiFormat::OpenAi, "https://x/v1", "m", "k", &msgs, att, "", "", &Value::Null, &[], false);
+        assert!(!plain.body.contains("tools"));
+        let r = build_request_tools(ApiFormat::Responses, "https://x/v1", "m", "k", &msgs, att, "", "", &tools, &after, false);
+        assert!(serde_json::from_str::<Value>(&r.body).unwrap()["input"][1]["tool_call_id"] == "c1");
+    }
+
+    #[test]
     fn openai_stream() {
         let f = ApiFormat::OpenAi;
         assert_eq!(parse_sse(f, r#"{"choices":[{"delta":{"content":"hi"}}]}"#), Some(Event::Text("hi".into())));
@@ -322,6 +425,7 @@ mod tests {
     }
     #[test]
     fn usage_is_reported() {
+        assert_eq!(parse_sse(ApiFormat::OpenAi, r#"{"choices":[],"usage":{"total_tokens":1500,"prompt_cache_hit_tokens":1200,"prompt_cache_miss_tokens":200}}"#), Some(Event::Tokens(300)));
         assert_eq!(parse_sse(ApiFormat::OpenAi, r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}"#), Some(Event::Tokens(12)));
         assert_eq!(parse_sse(ApiFormat::Anthropic, r#"{"type":"message_delta","usage":{"output_tokens":7}}"#), Some(Event::Tokens(7)));
     }

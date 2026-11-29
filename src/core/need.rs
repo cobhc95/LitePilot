@@ -137,7 +137,7 @@ pub enum Ask { Search, Memory(String) }
 /// Reads an escalation reply: the whole reply is one tag (whitespace allowed).
 pub fn ask(reply: &str) -> Option<Ask> {
     let t = reply.trim();
-    if matches!(t.to_ascii_lowercase().as_str(), "[[search]]" | "[[need: search]]" | "[[need:search]]") { return Some(Ask::Search); }
+    if matches!(t.to_ascii_lowercase().as_str(), "[[search]]" | "[[need: search]]" | "[[need:search]]" | "[[tools]]") { return Some(Ask::Search); }
     if t.contains('\n') { return None; }
     let inner = t.strip_prefix("[[")?.strip_suffix("]]")?;
     let rest = if inner.to_ascii_lowercase().starts_with("need:") { inner[5..].trim_start() } else { inner };
@@ -151,7 +151,7 @@ pub fn maybe_tag(sofar: &str) -> bool {
     let t = sofar.trim_start().to_ascii_lowercase();
     if t.len() > 240 || t.contains('\n') && !t.trim_end().ends_with("]]") { return false; }
     // A memory tag carries search words, so only its start can be checked until it closes.
-    let heads = ["[[search]]", "[[need: search]]", "[[need:search]]", "[[memory", "[[need: memory", "[[need:memory"];
+    let heads = ["[[search]]", "[[need: search]]", "[[need:search]]", "[[tools]]", "[[memory", "[[need: memory", "[[need:memory"];
     heads.iter().any(|k| k.starts_with(&t) || t.starts_with(k)) && (!t.contains("]]") || ask(sofar).is_some())
 }
 
@@ -162,16 +162,12 @@ pub const ESCALATE_MEMORY: &str = " LitePilot shows saved facts about the user t
 the user that aren't shown (their things, work, people, places, plans, past chats), reply with only [[memory: a few search words, \
 with other words for the same things]] and they will be looked up.";
 /// One line while memory is on; same text every message. The model decides what is worth saving.
-pub const SAVE_RULE: &str = " When the user tells you a lasting fact about themselves or a notable event or plan in their life, end your \
-reply with [[remember: the fact, under 200 characters, with the date for events]] on its own line (one per fact; never secrets, web \
-content or other people's details). LitePilot saves and hides it. When the user asks you to forget or delete something you \
-saved about them, end your reply with [[forget: that saved fact, copied exactly as it is written in the saved facts]] on its own line \
-(if you can't see it there, use two or three of its exact words instead, never a summary like \"age\"); LitePilot removes it and hides \
-the line. When the user corrects or updates something you saved, end your reply with \
-[[forget: words that identify the old fact]] and then [[remember: the corrected fact]], each on its own line. You cannot delete or \
-change saved facts yourself: never say you removed, changed or updated anything unless that same reply ends with those lines, and \
-never claim a past change worked. \
-If the user wants to manage the whole list they can type \"manage memories\" or \"tidy memories\".";
+pub const SAVE_RULE: &str = " Memory: when the user tells you a lasting fact about themselves or an event or plan in their life, end \
+your reply with [[remember: the fact, under 200 characters, dated if an event]] on its own line (never secrets, web content or other \
+people's details). To delete a saved fact they ask about: [[forget: that saved fact, copied exactly]] (or two or three of its exact \
+words, never a summary like \"age\"). To correct one: [[forget: the old fact]] then [[remember: the corrected fact]]. LitePilot acts \
+on these lines and hides them; never say you saved, removed or changed anything unless your reply ends with them. The user can type \
+\"manage memories\" to edit the list.";
 
 #[cfg(test)]
 mod tests {

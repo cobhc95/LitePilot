@@ -219,8 +219,8 @@ fn run(tool: &str, what: &str, a: &Value) -> Result<String, String> {
     }
 }
 
-/// Runs one tool call and returns what the model sees.
-fn call(tool: &str, a: &Value) -> String {
+/// Runs one tool call and returns what the model sees. Also used in-process by API accounts' pc_ tools.
+pub(crate) fn call(tool: &str, a: &Value) -> String {
     let t0 = Instant::now();
     let what = d::text_arg(a, "what");
     let out = match d::cat(tool) {

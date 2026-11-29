@@ -21,6 +21,7 @@ mod secrets;
 mod signin;
 mod thumbs;
 mod tidy;
+mod tools;
 mod turn_plan;
 mod settings;
 mod hover;

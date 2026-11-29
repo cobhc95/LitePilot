@@ -48,6 +48,56 @@ const ID_BLINK: usize = 3;
 const ID_UPDATE: usize = 4;
 const ID_RESIZED: usize = 5;
 const ID_ZOOMED: usize = 6;
+/// Shortly after LitePilot closes: puts back a window that closing it minimised (see `hide`).
+const ID_CLOSE_CHECK: usize = 7;
+
+thread_local! {
+    /// The other windows on screen just before LitePilot closed.
+    static ON_SCREEN: std::cell::RefCell<Vec<HWND>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// True for a window Windows reports as visible but doesn't show: a suspended app (Settings, Store), or one on
+/// another virtual desktop. Handing focus to one of those disturbs the windows actually on screen.
+unsafe fn cloaked(h: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut v = 0u32;
+    DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut v as *mut u32 as _, 4) == 0 && v != 0
+}
+
+/// The other programs' windows on screen now (shown, not minimised, not cloaked).
+unsafe fn windows_on_screen() -> Vec<HWND> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> i32 {
+        let v = &mut *(l as *mut Vec<HWND>);
+        if returnable(h) && !cloaked(h) && GetWindow(h, GW_OWNER).is_null() { v.push(h); }
+        1
+    }
+    let mut v: Vec<HWND> = Vec::new();
+    EnumWindows(Some(each), &mut v as *mut _ as LPARAM);
+    v
+}
+
+/// After LitePilot closed: a window that was on screen and is minimised now was disturbed by the close (Windows,
+/// or an app that minimises itself when focus moves), so it is put back without taking focus, and noted (which app)
+/// in close-check.log, to find the cause. More than two at once is something else (Win+D, say) and is left alone.
+fn restore_disturbed() {
+    let was = ON_SCREEN.with_borrow_mut(std::mem::take);
+    let hit: Vec<HWND> = was.into_iter().filter(|h| unsafe { IsWindow(*h) != 0 && IsIconic(*h) != 0 }).collect();
+    if hit.is_empty() || hit.len() > 2 { return; }
+    let mut log = String::new();
+    for h in hit {
+        unsafe { ShowWindow(h, SW_SHOWNOACTIVATE); }
+        let mut cls = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32) }.max(0) as usize;
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut pid); }
+        let exe = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).split(',').next().map(|s| s.trim_matches('"').to_string())).unwrap_or_default();
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        log += &format!("{secs} restored {exe} ({})\n", String::from_utf16_lossy(&cls[..n]));
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(app().data.join("close-check.log")) { let _ = f.write_all(log.as_bytes()); }
+}
 
 /// Runs the update tick soon from the message loop, never from inside another window's handler.
 pub fn update_tick_soon() { unsafe { PostMessageW(app().hwnd, WM_TIMER, ID_UPDATE, 0); } }
@@ -58,12 +108,14 @@ const CMD_SETTINGS: usize = 101;
 const CMD_QUIT: usize = 102;
 
 #[derive(Default)]
-struct Cancel { http: http::HttpCancel }
+struct Cancel { http: http::HttpCancel, stopped: std::sync::atomic::AtomicBool }
 impl Cancel {
     fn cancel(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
         self.http.cancel();
         cli::stop();
     }
+    fn stopped(&self) -> bool { self.stopped.load(Ordering::SeqCst) }
 }
 
 pub struct App {
@@ -350,6 +402,8 @@ fn chip_logo(a: &App) -> Option<&'static str> {
         "claude" => "claude", "codex" => "codex", "gemini" => "gemini", "meta" => "meta",
         // An API account gets DeepSeek's whale when it is DeepSeek's own API or a DeepSeek model.
         _ if p.base_url.to_lowercase().contains("deepseek.com") || p.model.to_lowercase().starts_with("deepseek") => "deepseek",
+        // Meta's own API (Llama) shows the same Meta mark as the Meta sign-in account.
+        _ if ["meta.ai", "llama.com"].iter().any(|h| p.base_url.to_lowercase().contains(h)) || ["llama", "muse-"].iter().any(|m| p.model.to_lowercase().starts_with(m)) => "meta",
         _ => return None,
     };
     (get_text(a.header) == chip_label(p)).then_some(kind)
@@ -936,12 +990,14 @@ pub fn hide() {
         // Hand focus back only if LitePilot still has it. If you already moved to another window (or minimized
         // LitePilot), that window keeps focus; pulling an older one forward is what disturbed other windows.
         let had_focus = GetForegroundWindow() == a.hwnd && IsIconic(a.hwnd) == 0;
+        // What's on screen now, so a window this close disturbs can be put back (see `restore_disturbed`).
+        ON_SCREEN.with_borrow_mut(|v| *v = windows_on_screen());
         if had_focus {
             // Back to the window you came from; failing that, the next real window down the stack (never the desktop).
-            let mut to = if returnable(a.prev) && IsWindowVisible(a.prev) != 0 && IsIconic(a.prev) == 0 { a.prev } else { std::ptr::null_mut() };
+            let mut to = if returnable(a.prev) && IsWindowVisible(a.prev) != 0 && IsIconic(a.prev) == 0 && !cloaked(a.prev) { a.prev } else { std::ptr::null_mut() };
             let mut h = GetWindow(a.hwnd, GW_HWNDNEXT);
             while to.is_null() && !h.is_null() {
-                if returnable(h) && IsWindowVisible(h) != 0 && IsIconic(h) == 0 && GetWindow(h, GW_OWNER).is_null() && GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as isize == 0 { to = h; }
+                if returnable(h) && IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !cloaked(h) && GetWindow(h, GW_OWNER).is_null() && GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as isize == 0 { to = h; }
                 h = GetWindow(h, GW_HWNDNEXT);
             }
             // Hand focus over while LitePilot is still in front: once it is hidden, Windows picks a window itself
@@ -949,6 +1005,7 @@ pub fn hide() {
             if !to.is_null() { SetForegroundWindow(to); }
         }
         ShowWindow(a.hwnd, SW_HIDE);
+        SetTimer(a.hwnd, ID_CLOSE_CHECK, 500, None);
         // Remember where the chat was scrolled before it is emptied, so showing it again goes back there.
         let (pos, _, _) = scroll_range(a.view);
         SAVED_SCROLL.with_borrow_mut(|s| *s = Some((a.chat.clone(), pos)));
@@ -1034,22 +1091,28 @@ pub(super) fn send_text(text: String) {
             }
         } else {
             let f = if p.kind == "anthropic" { ApiFormat::Anthropic } else { ApiFormat::OpenAi };
-            // API accounts: standing facts while the list is small, otherwise only the related ones.
-            let mut mem = memory_store::block_for(&mem_dir, mode);
+            // The standing instructions are the same every message, so the provider's cache serves them and the chat so
+            // far (cached input isn't counted, and costs a fraction). Everything that varies rides at the end of the
+            // message instead: related facts, the date and time, the fix rule, and how to use this message's tools.
+            let mut system = memory_store::block_for(&mem_dir, mode);
+            // The same save and delete lines as the sign-in accounts ([[remember: ...]], [[forget: ...]]); finish() acts on them.
+            if mode != "off" { if !system.trim().is_empty() { system += "\n\n"; } system += need::SAVE_RULE.trim_start(); }
+            system += crate::core::tools::ASK;
             // "delete that fact", "that's wrong": the fact is the one the last exchange was about, so its facts go along too.
             let mem_query = if memory::asks_change(&last_user) {
                 let prev: Vec<&str> = req_msgs.iter().rev().skip(1).take(2).map(|m| m.text.as_str()).collect();
                 format!("{} {last_user}", prev.join(" "))
             } else { last_user.clone() };
-            mem += &memory_store::relevant_for(&mem_dir, mode, &mem_query);
-            // The same save and delete lines as the sign-in accounts ([[remember: ...]], [[forget: ...]]); finish() acts on them.
-            if mode != "off" { if !mem.trim().is_empty() { mem += "\n\n"; } mem += need::SAVE_RULE.trim_start(); }
-            mem += &api_extras(&last_user, mode);
+            // Tools only as this message's own words need them; a follow-up asks for them with [[tools]].
+            let pick = crate::core::tools::pick(&[last_user.as_str()], search);
+            let mut extra = memory_store::relevant_for(&mem_dir, mode, &mem_query);
+            extra += &api_extras(&last_user, mode);
+            extra += &crate::core::tools::usage(&pick);
+            let mut msgs = req_msgs.clone();
+            if let Some(m) = msgs.last_mut().filter(|m| m.role == "user" && !extra.trim().is_empty()) { m.text += &format!("\n\n{}", extra.trim_start()); }
             let (f, base) = crate::core::models::route(&data, &p.id, &p.model, f, &p.base_url);
             let effort = crate::core::models::effective_effort(&data, &p.id, &p.model, &p.effort);
-            let r = build_request_with(f, &base, &p.model, &secrets::get(&p.id), &req_msgs, &att, &mem, &effort);
-            sink(Event::Phase("Waiting for reply".into()));
-            http::stream(&r, f, &cancel.http, &sink);
+            api_turn(f, &base, &p.model, &secrets::get(&p.id), &msgs, &att, &system, &effort, pick, search, &cancel, &sink);
         }
     });
 }
@@ -1149,6 +1212,87 @@ fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>, Vec<String>) {
     (saved, forgot, broad)
 }
 
+/// One reply from an API account, with tools (core::tools): the ones `pick` holds (web search only while Settings
+/// allows it), called the provider's own way. A model that got none (or not the ones it needs) replies with only
+/// [[tools]] and gets all of them. Each round streams the model's words; when it calls tools they run, their results
+/// go back, and it carries on, at most MAX_ROUNDS rounds (the last must answer). A provider that refuses tools gets
+/// the message again without them.
+#[allow(clippy::too_many_arguments)]
+fn api_turn(f: ApiFormat, base: &str, model: &str, key: &str, msgs: &[Msg], att: &std::path::Path, system: &str, effort: &str, mut pick: crate::core::tools::Pick, web: bool, cancel: &Cancel, sink: &dyn Fn(Event)) {
+    use crate::core::tools::{self as t, Acc, Pick};
+    use std::cell::{Cell, RefCell};
+    let users: Vec<&str> = msgs.iter().filter(|m| m.role == "user").map(|m| m.text.as_str()).collect();
+    let mut turn = super::tools::Turn::new(&users);
+    let mut after: Vec<serde_json::Value> = vec![];
+    let (mut with_tools, mut asked, mut round) = (true, false, 0);
+    let mut sys = system.to_string();
+    sink(Event::Phase("Waiting for reply".into()));
+    loop {
+        let last = round + 1 >= t::MAX_ROUNDS;
+        let list = if with_tools && pick.any() { t::format(f, &t::specs(&pick)) } else { serde_json::Value::Null };
+        let has_tools = !list.is_null();
+        // Until it has asked once, a reply may be just [[tools]]: held back from the screen while it could be.
+        let may_ask = with_tools && !asked && !pick.is_all();
+        let this_sys = if last && has_tools { format!("{sys}\n\nTools are finished for this reply: answer now from what they returned, and say what you couldn't find.") } else { sys.clone() };
+        let r = build_request_tools(f, base, model, key, msgs, att, &this_sys, effort, &list, &after, last && has_tools);
+        let acc = RefCell::new(Acc::default());
+        let failed: RefCell<Option<String>> = RefCell::new(None);
+        // Some models (DeepSeek) write a tool call as text when tools are refused: nothing from its marker on is shown.
+        // A trailing "<" waits for the next piece, which may show it starts that marker.
+        let (cut, shown) = (Cell::new(false), Cell::new(0usize));
+        // Words go on screen as they come; tool-call pieces, reasoning, the end and errors are kept until the round ends.
+        http::stream(&r, f, &cancel.http, &|e: Event| match e {
+            Event::ToolDelta { index, id, name, args } => acc.borrow_mut().add(index, &id, &name, &args),
+            Event::Reasoning(x) => acc.borrow_mut().reasoning.push_str(&x),
+            Event::Text(x) => {
+                let mut a = acc.borrow_mut();
+                if cut.get() { return; }
+                a.text.push_str(&x);
+                if let Some(i) = a.text.find("<\u{FF5C}") { cut.set(true); a.text.truncate(i); }
+                if may_ask && shown.get() == 0 && need::maybe_tag(&a.text) { return; }
+                let end = if !cut.get() && a.text.ends_with('<') { a.text.len() - 1 } else { a.text.len() };
+                if end > shown.get() { sink(Event::Text(a.text[shown.get()..end].to_string())); shown.set(end); }
+            }
+            Event::Done => {}
+            Event::Error(m) => *failed.borrow_mut() = Some(m),
+            other => sink(other),
+        });
+        if cancel.stopped() { return; }
+        // The model asked for its tools: the message goes again with all of them, the tag never shown.
+        if may_ask && shown.get() == 0 && need::ask(&acc.borrow().text) == Some(need::Ask::Search) && failed.borrow().is_none() {
+            asked = true;
+            let recent: Vec<&str> = users.iter().rev().take(3).copied().collect();
+            pick = Pick::asked(&recent, web);
+            sys += &t::usage(&pick);
+            sink(Event::Status("Getting tools".into()));
+            continue;
+        }
+        { let a = acc.borrow(); if a.text.len() > shown.get() { sink(Event::Text(a.text[shown.get()..].to_string())); } }
+        if let Some(m) = failed.into_inner() {
+            let l = m.to_lowercase();
+            let refused_tools = has_tools && after.is_empty() && acc.borrow().text.is_empty() && (l.contains("tool") || l.contains("function"));
+            if refused_tools { with_tools = false; continue; }
+            return sink(Event::Error(m));
+        }
+        let a = acc.into_inner();
+        let calls = a.calls();
+        if calls.is_empty() || last {
+            if a.text.trim().is_empty() { sink(Event::Text("I couldn't finish looking that up. Try asking in other words.".into())); }
+            return sink(Event::Done);
+        }
+        let results: Vec<String> = calls.iter().map(|c| {
+            sink(Event::Status(t::status(&c.name).into()));
+            super::tools::run(c, &mut turn)
+        }).collect();
+        if cancel.stopped() { return; }
+        // Words before the calls stay; the answer that follows starts on a new paragraph.
+        if !a.text.trim().is_empty() { sink(Event::Text("\n\n".into())); }
+        after.extend(t::assistant_turn(f, &a.text, &a.reasoning, &calls));
+        after.extend(t::result_turns(f, &calls, &results));
+        round += 1;
+    }
+}
+
 /// What an API account's instructions get for this message, on top of memory: the fix rule for a PC problem, and
 /// the local date and time (as the sign-in accounts get it) for a question about time or a stated fact or event,
 /// so it is saved with its date.
@@ -1218,6 +1362,8 @@ fn on_event(gen: u64, e: Event) {
         Event::Status(t) => add_step(a, t),
         Event::Phase(t) => set_phase(a, t),
         Event::Tokens(n) => a.tally.add(n),
+        // Tool-call pieces and reasoning are used by the API account's tool loop and never reach the window.
+        Event::ToolDelta { .. } | Event::Reasoning(_) => {}
         Event::Done => { a.tried.clear(); finish(a) }
         Event::Error(t) => {
             if !model_refused(&t) { a.tried.clear(); }
@@ -1415,9 +1561,15 @@ pub fn find_models(p: &Profile, key: &str, data: &std::path::Path) -> Result<Vec
     let mut headers = vec![];
     if f == ApiFormat::Anthropic { headers.push(("x-api-key".to_string(), key.to_string())); headers.push(("anthropic-version".to_string(), "2023-06-01".to_string())); }
     else if !key.is_empty() { headers.push(("Authorization".to_string(), format!("Bearer {key}"))); }
-    let body = http::get_text(&models::list_url(&p.base_url), &headers)?;
+    // Why a list failed is kept next to the list (never the key: anything key-like is blanked), for Settings and for fixing it.
+    let why = data.join(format!("models-error-{}.txt", p.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()));
+    let fail = |e: String| { let _ = std::fs::write(&why, crate::core::diag::redact(&e)); Err(e) };
+    let body = match http::get_text(&models::list_url(&p.base_url), &headers) { Ok(b) => b, Err(e) => return fail(e) };
     let list = models::parse(&body, f, &p.base_url);
-    if list.is_empty() { return Err("The provider answered, but listed no models this app can use.".into()); }
+    if list.is_empty() {
+        return fail(format!("The provider answered, but listed no models this app can use. It sent: {}", body.chars().take(400).collect::<String>()));
+    }
+    let _ = std::fs::remove_file(&why);
     models::save(data, &p.id, &list);
     Ok(list)
 }
@@ -1788,6 +1940,45 @@ fn lift_settings(a: &App) {
     unsafe {
         if !a.settings.is_null() && IsWindowVisible(a.settings) != 0 {
             SetWindowPos(a.settings, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod api_tools_live {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A short chat through the user's DeepSeek account the way the app sends it (fixed instructions, extras at the end,
+    /// tools only as needed): the tools used, the answer, and the tokens each message is counted as.
+    #[test]
+    #[ignore = "uses the real DeepSeek API account"]
+    fn deepseek_uses_tools() {
+        let data = PathBuf::from(std::env::var("APPDATA").unwrap()).join("LitePilot");
+        let cfg = Config::load(&data.join("config.json"));
+        let p = cfg.profiles.iter().find(|p| p.base_url.contains("deepseek")).expect("a DeepSeek account").clone();
+        let key = secrets::get(&p.id);
+        let (f, base) = crate::core::models::route(&data, &p.id, &p.model, ApiFormat::OpenAi, &p.base_url);
+        let system = format!("{}{}", need::SAVE_RULE.trim_start(), crate::core::tools::ASK);
+        let mut chat: Vec<Msg> = vec![];
+        let qs = std::env::var("LP_QS").unwrap_or_else(|_| "hi!|Is the Barclays on High Street in Colchester open right now?|What's the newest stable Rust version?|How much free space is on my C: drive?|thanks, that's all".into());
+        for q in qs.split('|') {
+            chat.push(Msg::new("user", q));
+            let pick = crate::core::tools::pick(&[q], true);
+            let mut msgs = chat.clone();
+            let extra = format!("{}{}", api_extras(q, "local"), crate::core::tools::usage(&pick));
+            if !extra.trim().is_empty() { msgs.last_mut().unwrap().text += &format!("\n\n{}", extra.trim_start()); }
+            let (text, steps, toks) = (RefCell::new(String::new()), RefCell::new(Vec::<String>::new()), RefCell::new(0u64));
+            let cancel = Cancel::default();
+            api_turn(f, &base, &p.model, &key, &msgs, &data.join("attachments"), &system, "", pick.clone(), true, &cancel, &|e| match e {
+                Event::Text(t) => text.borrow_mut().push_str(&t),
+                Event::Status(s) => steps.borrow_mut().push(s),
+                Event::Tokens(n) => *toks.borrow_mut() += n,
+                Event::Error(m) => steps.borrow_mut().push(format!("ERROR {m}")),
+                _ => {}
+            });
+            println!("Q: {q}\nPICK: {pick:?}\nSTEPS: {:?}\nTOKENS: {}\nA: {}\n", steps.borrow(), toks.borrow(), text.borrow().chars().take(500).collect::<String>());
+            chat.push(Msg::new("assistant", text.into_inner()));
         }
     }
 }
