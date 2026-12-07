@@ -252,8 +252,9 @@ impl Menu {
         let (words, _) = parse(&self.query);
         let active = &app().cfg.active;
         self.models.iter().enumerate().filter(|(_, m)| {
-            // Other accounts' models show only while you type ("haiku" from the ChatGPT account).
-            if words.is_empty() && m.3 != *active && !is_local(&m.3) { return false; }
+            // Other accounts' models show only while you type ("haiku" from the ChatGPT account). Models on this PC
+            // show only in the Local models account, never mixed into another account's list.
+            if m.3 != *active && (words.is_empty() || is_local(&m.3)) { return false; }
             let hay = format!("{} {} {}", m.0, m.1, m.4).to_lowercase();
             words.iter().all(|w| hay.contains(w.as_str()))
         }).map(|(i, _)| i).collect()
@@ -687,7 +688,7 @@ unsafe fn paint(h: HWND, dc: HDC, m: &Menu) {
         let idx = m.items.iter().position(|x| x == it).unwrap_or(0);
         if m.starts_others(idx) {
             let o = SelectObject(dc, a.small_font() as _);
-            text(dc, if m.items.get(idx).is_some_and(|it| matches!(it, Item::Model(i) if is_local(&m.models[*i].3))) { "On this PC" } else { "Other accounts" }, RECT { left: r.left + s(12), top: r.top - s(22), right: r.right, bottom: r.top - s(2) }, a.theme.muted, DT_LEFT);
+            text(dc, "Other accounts", RECT { left: r.left + s(12), top: r.top - s(22), right: r.right, bottom: r.top - s(2) }, a.theme.muted, DT_LEFT);
             SelectObject(dc, o);
         }
         if let Some(maker) = m.heading_at(idx) {

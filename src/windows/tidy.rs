@@ -38,12 +38,16 @@ pub fn choices(profiles: &[Profile]) -> Vec<(String, String, String)> {
 }
 
 /// Runs the model once and returns its reply text.
-fn oneshot(c: &Ctx, user: &str) -> Result<String, String> {
+fn oneshot(c: &Ctx, user: &str) -> Result<String, String> { oneshot_with(c, tidy::SYSTEM, user) }
+
+/// Runs the model once with these instructions (no tools, no web, no memory) and returns its reply text.
+pub fn oneshot_with(c: &Ctx, system: &str, user: &str) -> Result<String, String> {
     let p = &c.profile;
     if !p.is_login() {
+        if crate::core::local::is_builtin(&p.base_url) { super::local::ensure(&c.model, &|_| {})?; }
         let f = if p.kind == "anthropic" { ApiFormat::Anthropic } else { ApiFormat::OpenAi };
         let (f, base) = crate::core::models::route(&c.data, &p.id, &c.model, f, &p.base_url);
-        let r = build_request(f, &base, &c.model, &c.key, &[Msg::new("user", user)], &c.data, tidy::SYSTEM);
+        let r = build_request(f, &base, &c.model, &c.key, &[Msg::new("user", user)], &c.data, system);
         let (text, err) = (std::cell::RefCell::new(String::new()), std::cell::RefCell::new(String::new()));
         http::stream(&r, f, &http::HttpCancel::default(), &|e| match e { Event::Text(t) => text.borrow_mut().push_str(&t), Event::Error(m) => *err.borrow_mut() = m, _ => {} });
         let (t, e) = (text.into_inner(), err.into_inner());
@@ -59,7 +63,7 @@ fn oneshot(c: &Ctx, user: &str) -> Result<String, String> {
     if p.kind == "meta" { return Err("Tidy isn't available with Meta. Choose another account for tidying.".into()); }
     let plain_stdout = p.kind == "claude";
     let input = if p.kind == "claude" {
-        cmd.args(["-p", "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--system-prompt", tidy::SYSTEM]);
+        cmd.args(["-p", "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--system-prompt", system]);
         if !c.model.is_empty() { cmd.args(["--model", &c.model]); }
         user.to_string()
     } else {
@@ -67,7 +71,7 @@ fn oneshot(c: &Ctx, user: &str) -> Result<String, String> {
         for f in ["apps", "browser_use", "computer_use", "multi_agent", "shell_tool", "image_generation"] { cmd.args(["--disable", f]); }
         if !c.model.is_empty() { cmd.args(["-m", &c.model]); }
         cmd.arg("-o").arg(&out_file).arg("-");
-        format!("{}\n\n{user}", tidy::SYSTEM)
+        format!("{system}\n\n{user}")
     };
     let mut child = cmd.spawn().map_err(|e| format!("Couldn't start the model: {e}"))?;
     if let Some(mut si) = child.stdin.take() { let _ = si.write_all(input.as_bytes()); }

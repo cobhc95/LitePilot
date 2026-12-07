@@ -21,6 +21,7 @@ pub mod tidy;
 pub mod tools;
 pub mod update;
 pub mod usage;
+pub mod voice;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Msg {

@@ -52,6 +52,14 @@ The Copilot-key shortcut is on by default and registers Win+Shift+F23. Turn off 
 
 The **global hook fallback** is also on by default and can be turned off separately in Settings. If both Copilot options are enabled and normal registration fails, LitePilot installs a system-wide low-level keyboard hook to intercept that shortcut; it passes other keys through. Security software may flag global hooks, and Windows or keyboard implementations may still prevent this from working. Existing explicit settings are preserved.
 
+## Dictation
+
+Click the mic (or press Ctrl+Shift+D) and talk. Each phrase is typed into the box as soon as you pause, and listening stops by itself after 3 seconds of quiet (click again to stop sooner, Esc to cancel). Then the chat model tidies the whole thing: punctuation, capitals, filler like "um" removed, misheard words fixed. Ctrl+Z brings back the raw words.
+
+- **On this PC:** speech is turned into text by [whisper.cpp](https://github.com/ggml-org/whisper.cpp) with its multilingual base model (Arabic, English and 97 more). LitePilot downloads it once (about 70 MB), after asking. Your voice never leaves the PC; only the written words go to the chat model for tidying.
+- **Light:** whisper starts for each phrase (under a second), writes it down and exits. Nothing stays loaded between phrases, and while you aren't dictating it uses no memory.
+- **Fix dictated text with AI** (on by default) uses the account you are chatting with. Gemini and Meta accounts skip it, and so does turning it off; whisper's own punctuation is kept then.
+
 ## Memory
 
 <p>
@@ -108,7 +116,7 @@ The menu button opens quick actions (new chat, history, keep on top, copy, dicta
   <img src="screenshots/keys.png" alt="Keyboard shortcuts" width="250">
 </p>
 
-Settings cover accounts and API keys, the shortcut and startup options, appearance (theme, colors, font, size, spacing), every keyboard shortcut, performance, memory, your data and backups. Dictation (Windows voice typing) is off until you turn it on.
+Settings cover accounts and API keys, the shortcut and startup options, appearance (theme, colors, font, size, spacing), every keyboard shortcut, performance, memory, your data and backups. Dictation is off until you turn it on (Settings > Keys and startup > Allow dictation).
 
 ## Build
 

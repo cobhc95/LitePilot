@@ -51,6 +51,7 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
             0
         }
         // A summary of the older messages is in (or failed).
+        super::dictate::WM_DICTATED => { super::dictate::done(lp); 0 }
         super::context::WM_COMPACTED => { super::context::done(Box::from_raw(lp as *mut super::context::Compacted)); 0 }
         WM_HOTKEY | WM_TOGGLE => {
             // The shortcut hides the window only while you are in it. If it is open but behind another
@@ -87,6 +88,7 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
                 // The load may not have begun yet (the engine is starting): stop only after 3 s with nothing loading.
                 if now { IDLE.store(0, Ordering::Relaxed); } else if IDLE.fetch_add(1, Ordering::Relaxed) >= 20 { IDLE.store(0, Ordering::Relaxed); KillTimer(h, ID_LOADBAR); }
             }
+            if wp == super::dictate::ID_MIC_LEVEL { super::dictate::tick(); }
             if wp == ID_RENDER {
                 let a = app();
                 if a.dirty { render_tail(); }
@@ -391,7 +393,25 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
                 let old = SelectObject(d.hDC, a.icon_font as _);
                 let busy = is_send && a.streaming;
                 let glyph = w(match id { ID_SEND if busy => "\u{E71A}", ID_SEND => "\u{E74A}", ID_HISTORY => "\u{E81C}", ID_MIC => "\u{E720}", ID_NEW => "\u{E710}", ID_PIN if on => "\u{E718}", ID_PIN => "\u{E77A}", _ => "\u{E700}" });
+                // Dictating: red with a ring that follows the voice while listening, the accent with a turning
+                // ring while the words are written down and cleaned up.
+                let mic = if id == ID_MIC { super::dictate::state() } else { super::dictate::State::Idle };
+                let red = 0x3B3BE8;
+                match mic {
+                    super::dictate::State::Idle => {}
+                    super::dictate::State::Listening => { SetTextColor(d.hDC, red); }
+                    _ => { SetTextColor(d.hDC, a.theme.accent); }
+                }
                 DrawTextW(d.hDC, glyph.as_ptr(), 1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if mic != super::dictate::State::Idle {
+                    let s = GetDpiForWindow(a.hwnd).max(96) as f32 / 96.0;
+                    let (cx, cy) = ((d.rcItem.left + d.rcItem.right) as f32 / 2.0, (d.rcItem.top + d.rcItem.bottom) as f32 / 2.0);
+                    let r = ((d.rcItem.right - d.rcItem.left).min(d.rcItem.bottom - d.rcItem.top) as f32 / 2.0 - 2.5 * s).max(4.0);
+                    let mixc = |x: u32, y: u32, t: u32| (0..3).fold(0u32, |acc, i| acc | ((((x >> (8 * i)) & 255) * (100 - t) + ((y >> (8 * i)) & 255) * t) / 100) << (8 * i));
+                    let track = mixc(a.theme.bg, a.theme.muted, 30);
+                    let (pct, col) = if mic == super::dictate::State::Listening { (crate::windows::voice::level() as f32, red) } else { (super::dictate::spin() as f32, a.theme.accent) };
+                    images::ring(d.hDC, cx, cy, r, 1.6 * s, pct, track, col);
+                }
                 SelectObject(d.hDC, old);
             }
             1

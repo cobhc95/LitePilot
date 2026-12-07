@@ -100,7 +100,8 @@ pub struct Config {
     pub check_updates: bool, // once a day, LitePilot asks before installing a newer version
     pub share_memory: bool, // one facts list for every account (on), or a separate list per account (off)
     pub web_search: bool, // lets Claude and ChatGPT search the web (no file or command access)
-    pub dictation: bool, // mic button and shortcut for Windows voice typing; off by default
+    pub dictation: bool, // mic button and shortcut for built-in dictation; off by default
+    pub dictation_polish: bool, // dictated text is cleaned up (punctuation, filler) by the chat model; on by default
     pub trim_idle: bool, // squeeze the chat engine memory a few seconds after each reply; on by default
     pub close_idle: bool, // shut the chat engine down after being idle; off by default
     pub close_idle_minutes: u32,
@@ -145,6 +146,7 @@ impl Default for Config {
             start_with_windows: true,
             hide_on_blur: false,
             dictation: false,
+            dictation_polish: true,
             trim_idle: true,
             close_idle: false,
             close_idle_minutes: 5,
@@ -210,6 +212,7 @@ impl Config {
             start_with_windows: v["start_with_windows"].as_bool().unwrap_or(true),
             hide_on_blur: v["hide_on_blur"].as_bool().unwrap_or(false),
             dictation: v["dictation"].as_bool().unwrap_or(false),
+            dictation_polish: v["dictation_polish"].as_bool().unwrap_or(true),
             trim_idle: v["trim_idle"].as_bool().unwrap_or(true),
             close_idle: v["close_idle"].as_bool().unwrap_or(false),
             close_idle_minutes: v["close_idle_minutes"].as_u64().unwrap_or(5).clamp(1, 240) as u32,
@@ -250,7 +253,7 @@ impl Config {
         })).collect();
         let v = json!({
             "active": self.active, "hotkey": self.hotkey, "copilot_key": self.copilot_key, "copilot_hook_fallback": self.copilot_hook_fallback,
-            "start_with_windows": self.start_with_windows, "hide_on_blur": self.hide_on_blur, "dictation": self.dictation, "trim_idle": self.trim_idle, "close_idle": self.close_idle, "close_idle_minutes": self.close_idle_minutes, "trim_idle_seconds": self.trim_idle_seconds, "tips_left": self.tips_left, "memory_limit": self.memory_limit, "tidy_on": self.tidy_on, "tidy_auto": self.tidy_auto, "tidy_profile": self.tidy_profile, "tidy_model": self.tidy_model, "prewarm": self.prewarm, "hide_from_taskbar": self.hide_from_taskbar, "web_search": self.web_search, "share_memory": self.share_memory, "wrap_tables": self.wrap_tables, "check_updates": self.check_updates, "arrow_scroll": self.arrow_scroll, "on_top": self.on_top, "theme": self.theme, "font": self.font, "text_size": self.text_size,
+            "start_with_windows": self.start_with_windows, "hide_on_blur": self.hide_on_blur, "dictation": self.dictation, "dictation_polish": self.dictation_polish, "trim_idle": self.trim_idle, "close_idle": self.close_idle, "close_idle_minutes": self.close_idle_minutes, "trim_idle_seconds": self.trim_idle_seconds, "tips_left": self.tips_left, "memory_limit": self.memory_limit, "tidy_on": self.tidy_on, "tidy_auto": self.tidy_auto, "tidy_profile": self.tidy_profile, "tidy_model": self.tidy_model, "prewarm": self.prewarm, "hide_from_taskbar": self.hide_from_taskbar, "web_search": self.web_search, "share_memory": self.share_memory, "wrap_tables": self.wrap_tables, "check_updates": self.check_updates, "arrow_scroll": self.arrow_scroll, "on_top": self.on_top, "theme": self.theme, "font": self.font, "text_size": self.text_size,
             "palette": self.palette, "custom_bg": self.custom[0], "custom_text": self.custom[1], "custom_accent": self.custom[2],
             "window_x": self.window_pos.map(|p| p.0), "window_y": self.window_pos.map(|p| p.1),
             "window_w": self.window_size.map(|p| p.0), "window_h": self.window_size.map(|p| p.1), "spacing": self.spacing, "chat_zoom": self.chat_zoom,

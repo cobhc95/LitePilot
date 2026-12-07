@@ -358,7 +358,7 @@ pub(super) unsafe fn paint_prompt(h: HWND) {
     SetTextColor(hdc, a.theme.muted);
     let dpi = GetDpiForWindow(h).max(96) as i32;
     let s = |v: i32| v * dpi / 96;
-    let t = w("Ask anything");
+    let t = w(super::dictate::prompt().unwrap_or("Ask anything"));
     let mut sz = std::mem::zeroed::<SIZE>();
     GetTextExtentPoint32W(hdc, t.as_ptr(), t.len() as i32 - 1, &mut sz);
     TextOutW(hdc, r.left + s(7), r.top, t.as_ptr(), t.len() as i32 - 1); // clear of the caret

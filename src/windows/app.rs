@@ -5,6 +5,7 @@ use crate::core::{config::*, history, keys, memory, need, protocol::*, Msg};
 use std::cell::Cell;
 
 mod context;
+mod dictate;
 mod hotkeys;
 mod input;
 mod paint;
@@ -277,19 +278,8 @@ fn apply_zoom() {
 
 pub fn relayout() { if app().visible { place_children(); } }
 
-/// Starts Windows voice typing (Win+H) in the typing box. Speech runs in Windows, not in LitePilot.
-fn dictate() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    let a = app();
-    unsafe {
-        close_views();
-        SetForegroundWindow(a.hwnd);
-        SetFocus(a.input);
-        let key = |vk: u16, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } } };
-        let seq = [key(VK_LWIN, false), key(0x48, false), key(0x48, true), key(VK_LWIN, true)];
-        SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32);
-    }
-}
+/// The mic button and its shortcut: built-in dictation (see app::dictate).
+fn dictate() { dictate::toggle(); }
 
 /// The Send button's tooltip: Stop, with its keys, while a reply is loading.
 fn send_tip(a: &App, stopping: bool) {
@@ -999,6 +989,8 @@ pub fn show() {
 pub fn hide() {
     let a = app();
     if !a.visible { return; }
+    // Listening stops with the window: nothing is recorded while LitePilot is hidden.
+    dictate::cancel();
     chip_menu::close();
     tile_menu::close();
     close_views();
@@ -1955,7 +1947,7 @@ pub fn run(show_now: bool) {
         let pin_text = pin_tip_text();
         let k = |id: &str| keys::resolve(&a.cfg.keys).into_iter().find(|x| x.0 == id).map_or("unbound".to_string(), |x| keys::format(&x.1));
         let tips: [(HWND, Vec<u16>); 7] = [
-            (a.mic_btn, w(&format!("Dictate with Windows voice typing ({})", k("dictate")))),
+            (a.mic_btn, w(&format!("Dictate ({})", k("dictate")))),
             (a.header, w("Choose account, model, and effort (Ctrl+M)")),
             (a.history_btn, w("Previous chats (Ctrl+H)")),
             (a.new_btn, w("New chat (Ctrl+N or Ctrl+Shift+O)")),

@@ -62,7 +62,7 @@ enum Page { Home, Subs, Local, LocalModel, Login(&'static str), Api, Models, Sta
 enum Icon { G(&'static str), Chatgpt, Claude, Gemini, Meta, Deepseek }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tog { Share, Copilot, CopilotHook, Autostart, Blur, Taskbar, Web, Wrap, Mic, OnTop, Trim, Close, Warm, TidyOn, TidyAuto, Updates, Arrows, LocalShow }
+enum Tog { Share, Copilot, CopilotHook, Autostart, Blur, Taskbar, Web, Wrap, Mic, Polish, OnTop, Trim, Close, Warm, TidyOn, TidyAuto, Updates, Arrows, LocalShow }
 #[derive(Clone, Copy, PartialEq)]
 enum Pick { Theme, Palette, Font, Size, Spacing, Provider, TrimAfter, CloseAfter, MemLimit, TidyModel, MemMode, LocalDevice, LocalLayers, LocalCtx, LocalFlash }
 #[derive(Clone, Copy, PartialEq)]

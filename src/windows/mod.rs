@@ -27,6 +27,7 @@ mod turn_plan;
 mod settings;
 mod hover;
 mod updater;
+mod voice;
 pub mod util;
 
 pub fn run() {

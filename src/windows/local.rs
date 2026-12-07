@@ -174,7 +174,7 @@ fn install(phase: &dyn Fn(&str)) -> Result<(), String> {
     Ok(())
 }
 
-fn walk_for(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+pub(super) fn walk_for(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
         if p.is_dir() { if let Some(f) = walk_for(&p, name) { return Some(f); } }
