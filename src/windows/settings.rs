@@ -24,6 +24,10 @@ const WM_MOUSELEAVE_SETTINGS: u32 = 0x02A3;
 const WM_TIDY: u32 = WM_APP + 6;
 /// The provider's model list arrived: lParam is a Box<Result<(account id, model was blank, model ids), String>>.
 const WM_MODELS: u32 = WM_APP + 7;
+/// Something finished in the background (the engine download, the GPU list): rebuild the rows. lParam: Box<String> status, or 0.
+const WM_REBUILD: u32 = WM_APP + 8;
+/// Posted to open the folder picker once the key handler has finished (the dialog pumps messages).
+const WM_LOCALDIR: u32 = WM_APP + 9;
 /// True when the point (client coordinates) is inside the search box drawn above the rows.
 fn in_search(h: HWND, x: i32, y: i32) -> bool {
     let mut rc: RECT = unsafe { std::mem::zeroed() };
@@ -52,22 +56,22 @@ const LIMIT_STEPS: [u32; 8] = [50, 100, 200, 500, 1000, 2000, 5000, 10000];
 const CLOSE_STEPS: [u32; 14] = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Home, Subs, Login(&'static str), Api, Models, Startup, Appearance, Keys, Memory, ChatMem, ManageMem, Tidy, ImpExp, Limits, Data, Backup }
+enum Page { Home, Subs, Local, LocalModel, Login(&'static str), Api, Models, Startup, Appearance, Keys, Memory, ChatMem, ManageMem, Tidy, ImpExp, Limits, Data, Backup }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Icon { G(&'static str), Chatgpt, Claude, Gemini, Meta, Deepseek }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tog { Share, Copilot, CopilotHook, Autostart, Blur, Taskbar, Web, Wrap, Mic, OnTop, Trim, Close, Warm, TidyOn, TidyAuto, Updates, Arrows }
+enum Tog { Share, Copilot, CopilotHook, Autostart, Blur, Taskbar, Web, Wrap, Mic, OnTop, Trim, Close, Warm, TidyOn, TidyAuto, Updates, Arrows, LocalShow }
 #[derive(Clone, Copy, PartialEq)]
-enum Pick { Theme, Palette, Font, Size, Spacing, Provider, TrimAfter, CloseAfter, MemLimit, TidyModel, MemMode }
+enum Pick { Theme, Palette, Font, Size, Spacing, Provider, TrimAfter, CloseAfter, MemLimit, TidyModel, MemMode, LocalDevice, LocalLayers, LocalCtx, LocalFlash }
 #[derive(Clone, Copy, PartialEq)]
-enum Field { Hotkey, ApiName, ApiUrl, ApiModel, ApiKey, Custom(usize), MemAdd, Passphrase }
+enum Field { Hotkey, ApiName, ApiUrl, ApiModel, ApiKey, SearchKey, Custom(usize), MemAdd, Passphrase }
 #[derive(Clone, Copy, PartialEq)]
-enum Run { ModelsAll, ModelsNone, UpdateCheck, SignIn, SignOut, ApiSave, ApiRemove, KeysReset, MemClear, MemTidy, EngineClear, MemPaste, MemPrompt, DataOpen, DataCopy, DataWipe(u8), Export, Import, QuickExport, TidyNow, TidyApply, TidyDiscard, TidyUndo }
+enum Run { ModelsAll, ModelsNone, UpdateCheck, SignIn, SignOut, ApiSave, ApiRemove, SearchKeyRemove, KeysReset, MemClear, MemTidy, EngineClear, MemPaste, MemPrompt, DataOpen, DataCopy, DataWipe(u8), Export, Import, QuickExport, TidyNow, TidyApply, TidyDiscard, TidyUndo, LocalUse, LocalUseModel, LocalUnload, LocalAddDir, LocalRescan, LocalEngine, LocalReset }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind { Nav(Page), Jump(Page, usize), Toggle(Tog), Pick(Pick), Field(Field), Run(Run), Key(usize), MemItem(usize), ModelShow(usize), Info, Hint, Preview }
+enum Kind { Nav(Page), Jump(Page, usize), Toggle(Tog), Pick(Pick), Field(Field), Run(Run), Key(usize), MemItem(usize), ModelShow(usize), LocalItem(usize), LocalDir(usize), Info, Hint, Preview }
 
 impl Kind {
     fn selectable(self) -> bool { !matches!(self, Kind::Info | Kind::Hint | Kind::Preview) }
@@ -150,6 +154,7 @@ fn wipe(st: &mut St, which: u8) -> bool {
     if which == 3 || which == 9 { cli::reset(); ok &= clear_dir(&d.join("engine-memory")); }
     if which == 9 {
         for p in a.cfg.profiles.clone() { secrets::delete(&p.id); }
+        secrets::delete(crate::core::tools::SEARCH_KEY);
         set_autostart(false);
         a.cfg = Config::default();
         app::save_config();
@@ -200,6 +205,8 @@ struct St {
     /// Merges the AI proposed, waiting for the user to apply or discard them.
     plan: Vec<Merge>,
     tidying: bool,
+    /// The local model whose settings page is open (its place in local::models()).
+    local_sel: usize,
     fonts: Option<Fonts>,
 }
 
@@ -429,6 +436,30 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(h, std::ptr::null(), 0);
             0
         }
+        WM_REBUILD => {
+            if lp != 0 { let m = *Box::from_raw(lp as *mut String); with(|st| st.status = m); }
+            with(rebuild);
+            refit(h);
+            InvalidateRect(h, std::ptr::null(), 0);
+            0
+        }
+        WM_LOCALDIR => {
+            // Asked here, outside any borrow of the settings state.
+            if let Some(dir) = pick_folder(h) {
+                let data = app().data.clone();
+                let mut ls = crate::core::local::Settings::load(&data);
+                let d = dir.to_string_lossy().to_string();
+                if !ls.dirs.iter().any(|x| x.eq_ignore_ascii_case(&d)) { ls.dirs.push(d); }
+                let ok = ls.save(&data);
+                let a = app();
+                if crate::windows::local::sync_profile(&mut a.cfg, &data) { app::save_config(); app::update_header(); }
+                let n = crate::windows::local::models().len();
+                with(|st| { st.status = if ok { format!("Folder added. {n} models found.") } else { "Couldn't save the folder list.".into() }; rebuild(st); });
+                refit(h);
+                InvalidateRect(h, std::ptr::null(), 0);
+            }
+            0
+        }
         crate::windows::signin::WM_SIGNINS => {
             with(|st| if st.page == Page::Subs { rebuild(st); });
             InvalidateRect(h, std::ptr::null(), 0);
@@ -512,7 +543,7 @@ pub fn open() {
             Some(p) => (p.0.min(wa.right - ww).max(wa.left), p.1.min(wa.bottom - wh).max(wa.top)),
             None => (wa.left + (wa.right - wa.left - ww) / 2, wa.top + ((wa.bottom - wa.top - wh) / 2).max(0)),
         };
-        let mut st = St { page: Page::Home, rows: vec![], cursor: 0, seen_cursor: 0, scroll: 0, query: String::new(), sel_all: false, edit: None, capture: None, status: String::new(), rects: vec![], content_h: 0, view_h: 0, api_sel: 0, api: Default::default(), signed_in: false, login_note: String::new(), mem: Vec::new(), clear_armed: false, engine_armed: false, wipe_armed: None, pass: String::new(), plan: Vec::new(), tidying: false, fonts: Some(fonts) };
+        let mut st = St { page: Page::Home, rows: vec![], cursor: 0, seen_cursor: 0, scroll: 0, query: String::new(), sel_all: false, edit: None, capture: None, status: String::new(), rects: vec![], content_h: 0, view_h: 0, api_sel: 0, api: Default::default(), signed_in: false, login_note: String::new(), mem: Vec::new(), clear_armed: false, engine_armed: false, wipe_armed: None, pass: String::new(), plan: Vec::new(), tidying: false, local_sel: 0, fonts: Some(fonts) };
         st.api_sel = api_profiles().iter().position(|p| p.id == a.cfg.active).unwrap_or(0);
         st.rows = build_rows(&st);
         ST.set(Some(st));
@@ -572,6 +603,27 @@ fn backup_dialog(h: HWND, save: bool) -> Option<std::path::PathBuf> {
     }
     let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
     Some(String::from_utf16_lossy(&buf[..n]).into())
+}
+
+/// The standard folder picker. None when cancelled.
+fn pick_folder(h: HWND) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Shell::*;
+    unsafe {
+        windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32);
+        let title = w("Choose a folder with GGUF model files. Subfolders are searched too.");
+        let mut bi: BROWSEINFOW = std::mem::zeroed();
+        bi.hwndOwner = h;
+        bi.lpszTitle = title.as_ptr();
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() { return None; }
+        let mut buf = vec![0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) != 0;
+        windows_sys::Win32::System::Com::CoTaskMemFree(pidl as _);
+        if !ok { return None; }
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n]).into())
+    }
 }
 
 fn claude_memory_file() -> std::path::PathBuf { cli::claude_memory_dir(&app().data.join("empty")).join("MEMORY.md") }

@@ -271,7 +271,7 @@ mod tests {
                 Event::Done => phases.borrow_mut().push(format!("shown done@{}", t0.elapsed().as_millis())),
                 Event::Tokens(n) => phases.borrow_mut().push(format!("{n} tokens")),
                 Event::Error(m) => panic!("{m}"),
-                Event::ToolDelta { .. } | Event::Reasoning(_) => {}
+                Event::ToolDelta { .. } | Event::Reasoning(_) | Event::Context(_) => {}
             };
             // The same loop as the app: a held-back escalation tag sends the message again with what was asked for.
             let chat = root.join("chats").join("0000000000000001.jsonl").to_string_lossy().into_owned();

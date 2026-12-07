@@ -29,6 +29,7 @@ pub const PRESETS: &[(&str, &str, &str)] = &[
     ("OpenCode Zen", "openai", "https://opencode.ai/zen/v1"),
     ("OpenRouter", "openai", "https://openrouter.ai/api/v1"),
     ("Ollama (local)", "openai", "http://localhost:11434/v1"),
+    ("LM Studio server", "openai", "http://localhost:1234/v1"),
     ("Anthropic API", "anthropic", "https://api.anthropic.com/v1"),
 ];
 

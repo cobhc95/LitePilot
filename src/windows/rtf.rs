@@ -449,6 +449,9 @@ pub fn message(m: &Msg, th: &Theme) -> String {
         o.push_str("\\cell\\row{\\pard\\sa40\\fs40\\par}\\pard ");
     } else if m.role == "note" {
         note(&mut o, &m.text);
+    } else if m.role == "summary" {
+        // Where older messages were summarized for the model: a divider; the summary itself isn't shown.
+        note(&mut o, &format!("\u{2500}\u{2500}\u{2500}  {}  \u{2500}\u{2500}\u{2500}", crate::core::compact::label(&m.text)));
     } else if m.role == "error" {
         o.push_str("\\pard\\sb80\\sa30{\\b\\fs18\\cf2 Error}\\par\\pard ");
         for l in m.text.lines() {

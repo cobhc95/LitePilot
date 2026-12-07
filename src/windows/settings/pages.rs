@@ -6,7 +6,9 @@ use super::*;
 pub(super) fn page_title(p: Page) -> &'static str {
     match p {
         Page::Home => "Settings",
-        Page::Subs => "Accounts",
+        Page::Subs => "Models and accounts",
+        Page::Local => "Local models",
+        Page::LocalModel => "Local model",
         Page::Login("claude") => "Claude",
         Page::Login("gemini") => "Gemini",
         Page::Login("meta") => "Meta",
@@ -46,6 +48,7 @@ pub(super) fn toggle_meta(t: Tog) -> (&'static str, &'static str, &'static str) 
         Tog::Warm => ("\u{E945}", "Get it ready when the window opens", ""),
         Tog::TidyOn => ("\u{E9F5}", "Tidy memories with AI", "Off by default. Uses the model you choose"),
         Tog::TidyAuto => ("\u{E895}", "Tidy again after each import", "Off by default. Applies only merges that pass the safety checks"),
+        Tog::LocalShow => ("\u{E71D}", "Show in the model menu", "Off: hidden from the menu, the file stays"),
     }
 }
 
@@ -69,10 +72,27 @@ pub(super) fn toggle_on(t: Tog) -> bool {
         Tog::Warm => c.prewarm,
         Tog::TidyOn => c.tidy_on,
         Tog::TidyAuto => c.tidy_auto,
+        Tog::LocalShow => local_sel().is_some_and(|m| crate::windows::local::profile(c).is_none_or(|p| !crate::core::models::hidden(&app().data, &p.id).contains(&m.id))),
     }
 }
 
-pub(super) fn api_profiles() -> Vec<Profile> { app().cfg.profiles.iter().filter(|p| !p.is_login()).cloned().collect() }
+/// API-key accounts (the Local models account has its own page).
+pub(super) fn api_profiles() -> Vec<Profile> { app().cfg.profiles.iter().filter(|p| !p.is_login() && !crate::core::local::is_builtin(&p.base_url)).cloned().collect() }
+
+thread_local! { static LOCAL_SEL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// Remembers which local model's page is open, for the rows that don't get the settings state.
+pub(super) fn set_local_sel(st: &mut St, i: usize) { st.local_sel = i; LOCAL_SEL.set(i); }
+/// The local model whose page is open.
+pub(super) fn local_sel() -> Option<crate::core::local::Gguf> { crate::windows::local::models().into_iter().nth(LOCAL_SEL.get()) }
+pub(super) fn local_opts() -> crate::core::local::Opts {
+    local_sel().map(|m| crate::core::local::Settings::load(&app().data).opts(&m.id)).unwrap_or_default()
+}
+/// "On the GPU, 16K context" for a model's line.
+fn opts_line(o: &crate::core::local::Opts) -> String {
+    let dev = match o.device.as_str() { "cpu" => "On the CPU".to_string(), "auto" => "On the GPU".to_string(), d => format!("On {d}") };
+    format!("{dev}, {} context", crate::core::local::fmt_ctx(o.ctx))
+}
+fn fmt_size(b: u64) -> String { if b >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{} MB", b / 1_000_000) } }
 
 pub(super) fn provider_names() -> Vec<String> {
     api_profiles().into_iter().map(|p| p.name).chain(PRESETS.iter().map(|p| format!("Add {}", p.0))).collect()
@@ -109,7 +129,38 @@ pub(super) fn pick_values(p: Pick, st: &St) -> (Vec<String>, usize) {
             let m = shared_mode();
             (memory::MODES.iter().map(|x| x.0.to_string()).collect(), memory::MODES.iter().position(|x| x.1 == m).unwrap_or(0))
         }
+        Pick::LocalDevice => {
+            let (ids, names) = device_choices();
+            let cur = local_opts().device;
+            (names, ids.iter().position(|d| *d == cur).unwrap_or(0))
+        }
+        Pick::LocalLayers => {
+            let l = crate::core::local::LAYER_STEPS;
+            (l.iter().map(|v| if *v < 0 { "All that fit".to_string() } else { v.to_string() }).collect(), l.iter().position(|v| *v == local_opts().layers).unwrap_or(0))
+        }
+        Pick::LocalCtx => {
+            let c = crate::core::local::CTX_STEPS;
+            (c.iter().map(|v| crate::core::local::fmt_ctx(*v)).collect(), nearest(&c, local_opts().ctx))
+        }
+        Pick::LocalFlash => (vec!["Auto".into(), "On".into(), "Off".into()], crate::core::local::FLASH.iter().position(|f| *f == local_opts().flash).unwrap_or(0)),
     }
+}
+
+/// Where a local model can run: (llama.cpp name, what Settings shows). Best GPU, each GPU the engine sees, or the CPU.
+pub(super) fn device_choices() -> (Vec<String>, Vec<String>) {
+    let mut ids = vec!["auto".to_string()];
+    let mut names = vec!["Best GPU (Vulkan)".to_string()];
+    for (id, desc) in crate::windows::local::devices() {
+        ids.push(id.clone());
+        // "NVIDIA GeForce RTX 4080 (16376 MiB, 15000 MiB free)" -> "NVIDIA GeForce RTX 4080"
+        names.push(desc.split(" (").next().unwrap_or(&desc).to_string());
+    }
+    // A device saved earlier that isn't listed now (another PC, or not scanned yet) stays choosable.
+    let cur = local_opts().device;
+    if !ids.contains(&cur) && cur != "cpu" { ids.push(cur.clone()); names.push(cur); }
+    ids.push("cpu".into());
+    names.push("CPU only".into());
+    (ids, names)
 }
 
 pub(super) fn nearest(steps: &[u32], v: u32) -> usize {
@@ -129,6 +180,10 @@ pub(super) fn pick_meta(p: Pick) -> (&'static str, &'static str, &'static str) {
         Pick::MemLimit => ("\u{E9D9}", "Memory limit", "Most facts that can be kept"),
         Pick::TidyModel => ("\u{E950}", "Model for tidying", "\u{2190} \u{2192} to choose"),
         Pick::MemMode => ("\u{E8F2}", "Memory mode", "For every account"),
+        Pick::LocalDevice => ("\u{E7F8}", "Run on", "Vulkan works with any GPU"),
+        Pick::LocalLayers => ("\u{E9D9}", "GPU layers", "Fewer leaves more of the model in RAM"),
+        Pick::LocalCtx => ("\u{E8A5}", "Context length", "Longer chats, but more memory"),
+        Pick::LocalFlash => ("\u{E945}", "Flash attention", "Faster and smaller on most GPUs"),
     }
 }
 
@@ -139,6 +194,7 @@ pub(super) fn field_meta(f: Field) -> (&'static str, String) {
         Field::ApiUrl => ("\u{E71B}", "Address".into()),
         Field::ApiModel => ("\u{E950}", "Model".into()),
         Field::ApiKey => ("\u{E8D7}", "API key".into()),
+        Field::SearchKey => ("\u{E721}", "Brave Search key".into()),
         Field::Custom(i) => ("\u{E790}", ["Background color", "Text color", "Accent color"][i].into()),
         Field::MemAdd => ("\u{E710}", "Add a memory".into()),
         Field::Passphrase => ("\u{E72E}", "Passphrase".into()),
@@ -150,6 +206,8 @@ thread_local! { static KEY_SAVED: std::cell::Cell<bool> = const { std::cell::Cel
 /// Records whether the provider being edited already has a key in Credential Manager (shown as "Saved" instead of "empty").
 pub(super) fn set_key_saved(v: bool) { KEY_SAVED.set(v); }
 
+pub(super) fn search_key_saved() -> bool { !secrets::get(crate::core::tools::SEARCH_KEY).is_empty() }
+
 pub(super) fn field_value(f: Field, st: &St) -> String {
     let c = &app().cfg;
     match f {
@@ -158,6 +216,7 @@ pub(super) fn field_value(f: Field, st: &St) -> String {
         Field::ApiUrl => st.api[1].clone(),
         Field::ApiModel => st.api[2].clone(),
         Field::ApiKey => if st.api[3].is_empty() { if KEY_SAVED.get() { "Saved (hidden)".to_string() } else { String::new() } } else { "\u{2022}".repeat(st.api[3].chars().count().min(24)) },
+        Field::SearchKey => if search_key_saved() { "Saved (hidden)".to_string() } else { "Optional".to_string() },
         Field::Custom(i) => c.custom[i].clone(),
         Field::MemAdd => String::new(),
         Field::Passphrase => "\u{2022}".repeat(st.pass.chars().count().min(24)),
@@ -170,7 +229,7 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
     match page {
         Page::Home => vec![
-            row(g("\u{E77B}"), "Accounts", "Sign in with ChatGPT, Claude, Gemini, Meta, or add an API key", Kind::Nav(Page::Subs)),
+            row(g("\u{E77B}"), "Models and accounts", "Local models on this PC, ChatGPT, Claude, Gemini, Meta, or an API key", Kind::Nav(Page::Subs)),
             row(g("\u{E790}"), "Look and feel", "Colors, font, text size", Kind::Nav(Page::Appearance)),
             row(g("\u{E7E8}"), "Keys and startup", "Open shortcut, Copilot key, start with Windows, every other key", Kind::Nav(Page::Startup)),
             row(g("\u{E8B7}"), "Memory and data", "What it remembers, where files live, back up, delete", Kind::Nav(Page::Data)),
@@ -193,7 +252,12 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
                 let names: Vec<String> = apis.iter().map(|p| if c.active == p.id { format!("{} (in use)", p.name) } else { p.name.clone() }).collect();
                 names.join(", ")
             };
+            let local = crate::windows::local::models().len();
+            let local_sub = if local == 0 { "None found yet. Add a folder, or download models with LM Studio".to_string() }
+                else if crate::windows::local::profile(c).is_some_and(|p| p.id == c.active) { "In use for chats. Runs on this PC, no account or internet needed".into() }
+                else { "Runs on this PC, no account or internet needed".into() };
             vec![
+                row(g("\u{E7F8}"), "Local models", &local_sub, Kind::Nav(Page::Local)),
                 row(Icon::Chatgpt, "ChatGPT", &sub("codex", "Sign in with your plan"), Kind::Nav(Page::Login("codex"))),
                 row(Icon::Claude, "Claude", &sub("claude", "Sign in with your plan"), Kind::Nav(Page::Login("claude"))),
                 row(Icon::Gemini, "Gemini", &sub("gemini", "Sign in with your Google account"), Kind::Nav(Page::Login("gemini"))),
@@ -232,6 +296,61 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             }
             if api_profiles().get(st.api_sel).is_some() { v.push(row(g("\u{E74D}"), "Remove this provider and its key", "", Kind::Run(Run::ApiRemove))); }
             v.push(hint("Pay your provider directly. No extra downloads and no background apps. Your key is kept in Windows Credential Manager; leave it blank to keep the one already saved. Ctrl+S saves."));
+            let m = field_meta(Field::SearchKey);
+            v.push(row(g(m.0), &m.1, "", Kind::Field(Field::SearchKey)));
+            if search_key_saved() { v.push(row(g("\u{E74D}"), "Remove the Brave Search key", "", Kind::Run(Run::SearchKeyRemove))); }
+            v.push(hint("Optional, for every API account: with a key from brave.com/search/api, web searches use Brave's search API and find much better results. Without one, LitePilot reads search pages, which give apps poor results. Kept in Windows Credential Manager."));
+            v
+        }
+        Page::Local => {
+            let lp = crate::windows::local::profile(c).cloned();
+            let found = crate::windows::local::models();
+            let ls = crate::core::local::Settings::load(&app().data);
+            let mut v = vec![];
+            match crate::windows::local::engine_version() {
+                Some(ver) => v.push(row(g("\u{E73E}"), "Engine ready", &format!("llama.cpp {ver}, kept in LitePilot's folder"), Kind::Info)),
+                None => {
+                    v.push(row(g("\u{E896}"), "Download the engine now", "llama.cpp's server, about 40 MB. Otherwise it's offered the first time you chat with a local model", Kind::Run(Run::LocalEngine)));
+                }
+            }
+            if let Some(m) = crate::windows::local::running() {
+                let name = found.iter().find(|x| x.id == m).map_or(m.clone(), |x| x.name.clone());
+                v.push(row(g("\u{E7E8}"), &format!("Unload {name}"), "Gives its memory back now. The next message loads it again", Kind::Run(Run::LocalUnload)));
+            }
+            if lp.as_ref().is_some_and(|p| p.id != c.active) && !found.is_empty() {
+                v.push(row(g("\u{E77B}"), "Use local models for chats", "Or pick one from the model menu", Kind::Run(Run::LocalUse)));
+            }
+            if found.is_empty() { v.push(hint("No GGUF model files found. Download models with LM Studio, or add the folder where yours are below.")); }
+            for (i, m) in found.iter().enumerate() {
+                let in_use = lp.as_ref().is_some_and(|p| p.id == c.active && p.model == m.id);
+                let size = std::fs::metadata(&m.path).map(|x| x.len()).unwrap_or(0);
+                let line = format!("{}{}, {}", if in_use { "In use. " } else { "" }, opts_line(&ls.opts(&m.id)), fmt_size(size));
+                v.push(row(g("\u{E950}"), &m.name, &line, Kind::LocalItem(i)));
+            }
+            v.push(row(g("\u{E838}"), "Add a model folder\u{2026}", "For models kept somewhere else. Subfolders are searched too", Kind::Run(Run::LocalAddDir)));
+            for (i, d) in ls.dirs.iter().enumerate() { v.push(row(g("\u{E8B7}"), d, "Your folder. Delete removes it from the list (the files stay)", Kind::LocalDir(i))); }
+            v.push(row(g("\u{E72C}"), "Look for models again", "New files also show up by themselves when the model menu opens", Kind::Run(Run::LocalRescan)));
+            let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+            let auto: Vec<String> = crate::core::local::model_roots(&home, &app().data).into_iter().map(|p| p.to_string_lossy().to_string())
+                .filter(|p| !ls.dirs.contains(p)).collect();
+            v.push(hint(&format!("Also searched: {}. Models run with llama.cpp on your GPU through Vulkan (or the CPU); nothing leaves this PC.", auto.join(", "))));
+            v
+        }
+        Page::LocalModel => {
+            let Some(m) = local_sel() else { return vec![hint("That model file is gone.")] };
+            let o = local_opts();
+            let size = std::fs::metadata(&m.path).map(|x| x.len()).unwrap_or(0);
+            let mut v = vec![row(g("\u{E950}"), &m.name, &format!("{}, {}", m.path.to_string_lossy(), fmt_size(size)), Kind::Info)];
+            v.push(row(g("\u{E77B}"), "Use this model for chats", "", Kind::Run(Run::LocalUseModel)));
+            let t = toggle_meta(Tog::LocalShow);
+            v.push(row(g(t.0), t.1, t.2, Kind::Toggle(Tog::LocalShow)));
+            let mut picks = vec![Pick::LocalDevice];
+            if o.device != "cpu" { picks.push(Pick::LocalLayers); }
+            picks.extend([Pick::LocalCtx, Pick::LocalFlash]);
+            for p in picks { let x = pick_meta(p); v.push(row(g(x.0), x.1, x.2, Kind::Pick(p))); }
+            if crate::windows::local::engine_version().is_none() { v.push(hint("Your GPUs are listed here once the engine is downloaded.")); }
+            v.push(row(g("\u{E72C}"), "Back to the defaults", "Best GPU, all layers, 16K context, flash attention auto", Kind::Run(Run::LocalReset)));
+            v.push(hint("Changes apply to the next message: the model loads again with them. If it runs out of memory, try fewer GPU layers or a shorter context."));
             v
         }
         Page::Models => {
@@ -399,7 +518,7 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
 /// Every setting with a name, for the home search: (page, position among that page's selectable rows, title, where).
 pub(super) fn index(st: &St) -> Vec<(Page, usize, String, String)> {
     let mut out = vec![];
-    for p in [Page::Login("codex"), Page::Login("claude"), Page::Login("gemini"), Page::Login("meta"), Page::Api, Page::Startup, Page::Appearance, Page::Keys, Page::Memory, Page::ChatMem, Page::Data, Page::Backup] {
+    for p in [Page::Local, Page::Login("codex"), Page::Login("claude"), Page::Login("gemini"), Page::Login("meta"), Page::Api, Page::Startup, Page::Appearance, Page::Keys, Page::Memory, Page::ChatMem, Page::Data, Page::Backup] {
         let rows = rows_for(p, st, "");
         for (i, r) in rows.iter().filter(|r| r.kind.selectable()).enumerate() {
             out.push((p, i, r.title.clone(), page_title(p).to_string()));
@@ -446,6 +565,11 @@ pub(super) fn goto(st: &mut St, page: Page, sel_idx: usize) {
     // Coming back from the models list keeps whatever was typed and not yet saved.
     if page == Page::Api && from != Page::Models { api_load(st); }
     // The Accounts page shows who is signed in: check again each time it opens (WM_SIGNINS redraws it).
+    // The GPU list comes from the engine (a second or two), so it's fetched in the background the first time.
+    if matches!(page, Page::Local | Page::LocalModel) {
+        let h = app().settings as usize;
+        std::thread::spawn(move || { if crate::windows::local::scan_devices() { unsafe { PostMessageW(h as HWND, WM_REBUILD, 0, 0); } } });
+    }
     if page == Page::Subs { let a = app(); crate::windows::signin::refresh(&[a.settings as isize, a.hwnd as isize], true); }
     st.clear_armed = false;
     st.wipe_armed = None;

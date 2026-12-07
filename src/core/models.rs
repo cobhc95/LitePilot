@@ -238,4 +238,12 @@ mod tests {
         assert!(stale(&dir, "api-1") && hidden(&dir, "api-1").is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn lm_studio_list_keeps_chat_models() {
+        let body = r#"{"data":[{"id":"google/gemma-4-12b-qat","object":"model"},{"id":"qwen4-35b-a3b","object":"model"},{"id":"text-embedding-nomic-embed-text-v1.5","object":"model"}],"object":"list"}"#;
+        let ids: Vec<String> = parse(body, ApiFormat::OpenAi, "http://localhost:1234/v1").into_iter().map(|f| f.id).collect();
+        assert_eq!(ids, ["google/gemma-4-12b-qat", "qwen4-35b-a3b"]);
+    }
+
 }

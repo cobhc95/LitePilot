@@ -128,7 +128,8 @@ pub(super) fn key_down(h: HWND, vk: u16) {
             VK_RETURN => activate(h, st),
             VK_F2 => { if let Some(Kind::Key(i)) = kind { st.capture = Some(Cap::Key(i)); st.status = "Press the new keys. Esc cancels, Backspace clears.".into(); } }
             VK_DELETE => {
-                if let Some(Kind::MemItem(i)) = kind {
+                if let Some(Kind::LocalDir(i)) = kind { local_remove_dir(st, i); }
+                else if let Some(Kind::MemItem(i)) = kind {
                     let mut list = st.mem.clone();
                     if i < list.len() { list.remove(i); }
                     if memory_store::save(&app::mem_dir(), &list) { st.mem = list; st.status = "Deleted.".into(); app::forget_memory_undo(); } else { st.status = "Couldn't save the memory file.".into(); }
@@ -151,7 +152,7 @@ pub(super) fn key_down(h: HWND, vk: u16) {
             VK_RIGHT => match kind {
                 Some(Kind::Pick(p)) => step_pick(h, st, p, 1),
                 Some(Kind::Toggle(t)) => set_toggle(h, st, t, true),
-                Some(Kind::Nav(_)) | Some(Kind::Jump(..)) => activate(h, st),
+                Some(Kind::Nav(_)) | Some(Kind::Jump(..)) | Some(Kind::LocalItem(_)) => activate(h, st),
                 _ => {}
             },
             VK_LEFT => match kind {
@@ -160,13 +161,13 @@ pub(super) fn key_down(h: HWND, vk: u16) {
                 _ => {}
             },
             VK_SPACE => {
-                let used = matches!(kind, Some(Kind::Toggle(_) | Kind::ModelShow(_) | Kind::Pick(_) | Kind::Nav(_) | Kind::Jump(..) | Kind::Run(_) | Kind::Field(_) | Kind::Key(_)));
+                let used = matches!(kind, Some(Kind::Toggle(_) | Kind::ModelShow(_) | Kind::Pick(_) | Kind::Nav(_) | Kind::Jump(..) | Kind::LocalItem(_) | Kind::Run(_) | Kind::Field(_) | Kind::Key(_)));
                 SPACE_USED.set(used);
                 match kind {
                     Some(Kind::Toggle(t)) => { let on = !toggle_on(t); set_toggle(h, st, t, on); }
                     Some(Kind::ModelShow(i)) => toggle_model(st, i),
                     Some(Kind::Pick(p)) => step_pick(h, st, p, 1),
-                    Some(Kind::Nav(_)) | Some(Kind::Jump(..)) | Some(Kind::Run(_)) | Some(Kind::Field(_)) | Some(Kind::Key(_)) => activate(h, st),
+                    Some(Kind::Nav(_)) | Some(Kind::Jump(..)) | Some(Kind::LocalItem(_)) | Some(Kind::Run(_)) | Some(Kind::Field(_)) | Some(Kind::Key(_)) => activate(h, st),
                     _ => {}
                 }
             }

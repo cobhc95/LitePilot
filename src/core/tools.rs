@@ -275,6 +275,26 @@ fn base64_text(s: &str) -> Option<String> {
 }
 
 /// Bing's results page. Its links go through Bing (…&u=a1<the real link in base64>), so the real link is read from them.
+/// Bing's news results page (bing.com/news/search): each story's headline, link, publisher and age, in Bing's order.
+/// The snippet says who published it and how long ago ("The Daily Telegraph, 7h ago").
+pub fn bing_news(html: &str) -> Vec<Hit> {
+    html.split("<a class=\"news_fbwcard").skip(1).filter_map(|card| {
+        let url = entities(between(card, "href=\"", "\"")?);
+        if !url.starts_with("http") { return None; }
+        let title = entities(between(card, "news_title\" tabindex=\"-1\" title=\"", "\"").or_else(|| between(card, "<img title=\"", "\""))?);
+        let source = between(card, "<cite title=\"", "\"").map(entities).unwrap_or_default();
+        let age = between(card, "b_secondaryText\">", "</span>").map(|a| strip_tags(&entities(a)).trim_start_matches(|c: char| !c.is_ascii_alphanumeric()).trim().to_string()).unwrap_or_default();
+        let snippet = match (source.is_empty(), age.is_empty()) { (false, false) => format!("{source}, {age} ago"), (false, true) => source, (true, false) => format!("{age} ago"), _ => String::new() };
+        Some(Hit { title, url, snippet })
+    }).collect()
+}
+
+/// True when a search is about the news or something recent, so news results are looked at first.
+pub fn newsy(q: &str) -> bool {
+    let l = q.to_lowercase();
+    ["news", "headline", "today", "tonight", "yesterday", "this week", "latest", "breaking", "current events", "just announced", "happened"].iter().any(|w| l.contains(w))
+}
+
 pub fn bing_html(html: &str) -> Vec<Hit> {
     html.split("<li class=\"b_algo\"").skip(1).filter_map(|part| {
         let part = part.split("</li>").next().unwrap_or(part);
@@ -287,6 +307,27 @@ pub fn bing_html(html: &str) -> Vec<Hit> {
         let snippet = between(caption, "<p", "</p>").map(|p| p.split_once('>').map_or(p, |x| x.1)).unwrap_or("");
         let snippet = strip_tags(snippet.split("<a class=\"b_algoReadMore\"").next().unwrap_or(snippet));
         Some(Hit { title, url, snippet })
+    }).collect()
+}
+
+/// Where the Brave Search API key is kept in Credential Manager (beside the accounts' keys).
+pub const SEARCH_KEY: &str = "search-brave";
+
+/// The Brave Search API's web results for a query (at most 8, British English).
+pub fn brave_api_url(q: &str) -> String {
+    format!("https://api.search.brave.com/res/v1/web/search?q={}&count=8&country=gb&search_lang=en", encode(q))
+}
+
+/// The Brave Search API's JSON reply as hits; its snippets mark the matched words with <strong>.
+pub fn brave_api(json: &str) -> Vec<Hit> {
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    v["web"]["results"].as_array().into_iter().flatten().filter_map(|r| {
+        let url = r["url"].as_str()?.to_string();
+        url.starts_with("http").then(|| Hit {
+            title: strip_tags(r["title"].as_str().unwrap_or("")),
+            url,
+            snippet: strip_tags(r["description"].as_str().unwrap_or("")),
+        })
     }).collect()
 }
 
@@ -539,6 +580,12 @@ mod tests {
             Hit { title: "Plain".into(), url: "https://example.com/a".into(), snippet: String::new() },
         ]);
         assert_eq!(base64_text("aHR0cHM6Ly9naXRodWIuY29tL3J1c3QtbGFuZy9ydXN0L3JlbGVhc2Vz").as_deref(), Some("https://github.com/rust-lang/rust/releases"));
+        let brave = r#"{"type":"search","query":{"original":"broadband colchester"},"web":{"type":"search","results":[
+            {"title":"Broadband in <strong>Colchester</strong>","url":"https://www.broadbandcheck.co.uk/essex/colchester","description":"Full fibre &amp; <strong>broadband</strong> coverage","profile":{"name":"x"}},
+            {"title":"no link"},{"title":"Bad","url":"javascript:x"}]}}"#;
+        assert_eq!(brave_api(brave), vec![Hit { title: "Broadband in Colchester".into(), url: "https://www.broadbandcheck.co.uk/essex/colchester".into(), snippet: "Full fibre & broadband coverage".into() }]);
+        assert!(brave_api(r#"{"type":"ErrorResponse","error":{"code":"SUBSCRIPTION_TOKEN_INVALID"}}"#).is_empty() && brave_api("not json").is_empty());
+        assert!(brave_api_url("a b&c").contains("q=a+b%26c") || brave_api_url("a b&c").contains("q=a%20b%26c"));
     }
 
     #[test]
@@ -583,4 +630,17 @@ mod tests {
         assert!(place_report("Nowhere", &json!([]), None, 0).contains("No place found"));
         assert_eq!(encode("Barclays, Colchester"), "Barclays%2C%20Colchester");
     }
+
+    #[test]
+    fn reads_bing_news_cards() {
+        let html = r#"<x><a class="news_fbwcard wimg nosnp" target="_blank" href="https://www.telegraph.co.uk/us/news/2026/12/07/doj/" h="ID=news"><div class="citm_img"><img title="DOJ &#8216;investigating&#8217; Alice Huang" width="308"/></div><cite title="The Daily Telegraph"><span class="na_footer_name">The Daily Telegraph</span><span class="b_secondaryText">&nbsp;&#0183;&#32;7h</span></cite></div></div><div class="na_t news_title" tabindex="-1" title="DOJ &#8216;investigating&#8217; Alice Huang">x</div></a>
+            <a class="news_fbwcard" href="/news/internal">no</a>"#;
+        let h = bing_news(html);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].url, "https://www.telegraph.co.uk/us/news/2026/12/07/doj/");
+        assert_eq!(h[0].title, "DOJ \u{2018}investigating\u{2019} Alice Huang");
+        assert_eq!(h[0].snippet, "The Daily Telegraph, 7h ago");
+        assert!(newsy("What happened in the news today?") && !newsy("rust borrow checker"));
+    }
+
 }

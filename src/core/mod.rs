@@ -3,11 +3,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod config;
 pub mod attach;
 pub mod backup;
+pub mod compact;
 pub mod copilot_key;
 pub mod diag;
 pub mod fix;
 pub mod history;
 pub mod keys;
+pub mod local;
 pub mod mcp;
 pub mod memory;
 pub mod models;
@@ -22,7 +24,7 @@ pub mod usage;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Msg {
-    pub role: String, // user | assistant | error | note (shown only, never sent)
+    pub role: String, // user | assistant | error | note (shown only, never sent) | summary (see compact)
     pub text: String,
 }
 impl Msg {

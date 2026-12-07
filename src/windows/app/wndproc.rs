@@ -50,6 +50,8 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
             }
             0
         }
+        // A summary of the older messages is in (or failed).
+        super::context::WM_COMPACTED => { super::context::done(Box::from_raw(lp as *mut super::context::Compacted)); 0 }
         WM_HOTKEY | WM_TOGGLE => {
             // The shortcut hides the window only while you are in it. If it is open but behind another
             // program (keep on top off), the first press brings it forward instead of hiding it.
@@ -69,6 +71,22 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
             0
         }
         WM_TIMER => {
+            if wp == ID_LOADBAR {
+                use std::sync::atomic::{AtomicBool, AtomicU32};
+                static WAS: AtomicBool = AtomicBool::new(false);
+                static IDLE: AtomicU32 = AtomicU32::new(0);
+                static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+                let a = app();
+                let now = crate::windows::local::any_loading();
+                // Started or finished: the chip grows room for the percentage, or gives it back.
+                if WAS.swap(now, Ordering::Relaxed) != now { update_header(); }
+                // Redrawn only when the bar moved, so the chip never flickers while it waits.
+                let p = a.cfg.active_profile();
+                let pct = crate::windows::local::loading(&p.model).map_or(u32::MAX, |v| v as u32);
+                if LAST.swap(pct, Ordering::Relaxed) != pct { InvalidateRect(a.header, std::ptr::null(), 0); }
+                // The load may not have begun yet (the engine is starting): stop only after 3 s with nothing loading.
+                if now { IDLE.store(0, Ordering::Relaxed); } else if IDLE.fetch_add(1, Ordering::Relaxed) >= 20 { IDLE.store(0, Ordering::Relaxed); KillTimer(h, ID_LOADBAR); }
+            }
             if wp == ID_RENDER {
                 let a = app();
                 if a.dirty { render_tail(); }
@@ -318,8 +336,26 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
             SetBkMode(d.hDC, 1);
             SetTextColor(d.hDC, if is_send || on { a.theme.accent } else if hot { a.theme.text } else { a.theme.muted });
             let mut rc = d.rcItem;
+            // A local model loading: the chip fills with the accent from the left as it loads, edge marked.
+            let load = if id == ID_PROFILE { let p = a.cfg.active_profile(); if crate::core::local::is_builtin(&p.base_url) { crate::windows::local::loading(&p.model) } else { None } } else { None };
+            if let Some(pct) = load {
+                let r = d.rcItem;
+                let fillw = (r.right - r.left) * pct.max(3) as i32 / 100;
+                let mixc = |x: u32, y: u32, t: u32| (0..3).fold(0u32, |acc, i| acc | ((((x >> (8 * i)) & 255) * (100 - t) + ((y >> (8 * i)) & 255) * t) / 100) << (8 * i));
+                let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, 12, 12);
+                SelectClipRgn(d.hDC, rgn);
+                let fb = CreateSolidBrush(mixc(a.theme.code, a.theme.accent, 32));
+                FillRect(d.hDC, &RECT { left: r.left, top: r.top, right: r.left + fillw, bottom: r.bottom }, fb);
+                DeleteObject(fb as _);
+                let eb = CreateSolidBrush(a.theme.accent);
+                let dpi = GetDpiForWindow(a.hwnd).max(96) as i32;
+                FillRect(d.hDC, &RECT { left: r.left + fillw - 2 * dpi / 96, top: r.top, right: r.left + fillw, bottom: r.bottom }, eb);
+                DeleteObject(eb as _);
+                SelectClipRgn(d.hDC, std::ptr::null_mut());
+                DeleteObject(rgn as _);
+            }
             if id == ID_PROFILE {
-                if a.streaming { SetTextColor(d.hDC, a.theme.accent); }
+                if a.streaming || load.is_some() { SetTextColor(d.hDC, a.theme.accent); }
                 let old = SelectObject(d.hDC, a.small_font as _);
                 let t = w(&get_text(d.hwndItem));
                 let dpi = GetDpiForWindow(a.hwnd).max(96) as i32;
@@ -329,7 +365,27 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
                     draw_logo(d.hDC, kind, rc.left, (rc.top + rc.bottom) / 2, 14 * dpi / 96, color);
                     rc.left += 20 * dpi / 96;
                 }
-                DrawTextW(d.hDC, t.as_ptr(), t.len() as i32 - 1, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                if let Some(pct) = load {
+                    // "Gemma 4 12B QAT  42%": the share loaded after the name.
+                    let lt = w(&format!("{}  {}%", get_text(d.hwndItem), pct));
+                    SetTextColor(d.hDC, a.theme.text);
+                    DrawTextW(d.hDC, lt.as_ptr(), lt.len() as i32 - 1, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                } else {
+                    DrawTextW(d.hDC, t.as_ptr(), t.len() as i32 - 1, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    // A local model: how full its context is, as a ring after the name. Muted while there's room,
+                    // amber past 60%, the accent past 85% (the older messages are summarized then).
+                    if let Some((used, max, _)) = super::context::context().filter(|c| c.1 > 0) {
+                        let pct = (used * 100 / max).min(100);
+                        let col = if super::context::busy() || pct >= crate::core::compact::AUTO_AT { a.theme.accent } else if pct >= 60 { 0x1A9BF5 } else { a.theme.muted };
+                        let mixc = |x: u32, y: u32, t: u32| (0..3).fold(0u32, |acc, i| acc | ((((x >> (8 * i)) & 255) * (100 - t) + ((y >> (8 * i)) & 255) * t) / 100) << (8 * i));
+                        let track = mixc(mixc(a.theme.code, a.theme.bubble, 50), a.theme.muted, 35);
+                        let s = dpi as f32 / 96.0;
+                        let cx = d.rcItem.right as f32 - 14.0 * s;
+                        let cy = (d.rcItem.top + d.rcItem.bottom) as f32 / 2.0;
+                        let shown = if used > 0 { (pct as f32).max(4.0) } else { 0.0 };
+                        images::ring(d.hDC, cx, cy, 5.0 * s, 2.0 * s, shown, track, col);
+                    }
+                }
                 SelectObject(d.hDC, old);
             } else {
                 let old = SelectObject(d.hDC, a.icon_font as _);

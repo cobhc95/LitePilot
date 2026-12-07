@@ -1,4 +1,5 @@
-//! Runs the tools API accounts call (see core::tools): web search (Bing, then DuckDuckGo), reading a page, a
+//! Runs the tools API accounts call (see core::tools): web search (the Brave Search API when the user added a key,
+//! else Bing, then DuckDuckGo), reading a page, a
 //! place's time, weather and opening hours (OpenStreetMap and Open-Meteo), and the read-only PC checks (windows/diag).
 use super::http;
 use crate::core::tools::{self as t, Call};
@@ -50,17 +51,37 @@ fn get(url: &str) -> Result<String, String> {
 fn search(q: &str, turn: &mut Turn) -> String {
     if q.is_empty() { return "Give a query to search for.".into(); }
     let q: String = q.chars().take(300).collect();
-    // Bing's results page is the best; its RSS feed only matches single words in longer questions; DuckDuckGo soon asks for a captcha.
-    let mut hits = get(&format!("https://www.bing.com/search?q={}&setlang=en-GB", t::encode(&q))).map(|x| t::bing_html(&x)).unwrap_or_default();
+    // With the user's Brave Search API key, a real search API answers. Without one, LitePilot reads search pages,
+    // and those now give programs poor results: Bing matches only one word of the query, DuckDuckGo soon asks for a captcha.
+    let key = super::secrets::get(t::SEARCH_KEY);
+    let mut note = "";
+    let mut hits = Vec::new();
+    if !key.is_empty() {
+        match http::get_text(&t::brave_api_url(&q), &[("Accept".into(), "application/json".into()), ("X-Subscription-Token".into(), key)]) {
+            Ok(x) => hits = t::brave_api(&x),
+            Err(e) if ["HTTP 401", "HTTP 403", "HTTP 422"].iter().any(|c| e.starts_with(c)) => note = "\n(The Brave Search key in LitePilot's settings was refused, so these results come from a web page search and may be poorer. Tell the user.)",
+            Err(_) => note = "\n(Brave Search didn't answer, so these results come from a web page search and may be poorer.)",
+        }
+    }
+    // News and anything recent: Bing's news page first (dated stories, each with its publisher), then the web.
+    let mut news = Vec::new();
+    if hits.is_empty() && t::newsy(&q) {
+        news = get(&format!("https://www.bing.com/news/search?q={}&setlang=en-GB", t::encode(&q))).map(|x| t::bing_news(&x)).unwrap_or_default();
+        news.truncate(6);
+    }
+    if hits.is_empty() {
+        hits = get(&format!("https://www.bing.com/search?q={}&setlang=en-GB", t::encode(&q))).map(|x| t::bing_html(&x)).unwrap_or_default();
+    }
     if hits.is_empty() {
         hits = get(&format!("https://www.bing.com/search?format=rss&q={}", t::encode(&q))).map(|x| t::bing_rss(&x)).unwrap_or_default();
     }
     if hits.is_empty() {
         hits = get(&format!("https://html.duckduckgo.com/html/?q={}", t::encode(&q))).map(|x| t::ddg_html(&x)).unwrap_or_default();
     }
+    if !news.is_empty() { hits.truncate(4); news.extend(hits); hits = news; }
     hits.retain(|h| !t::private_url(&h.url));
     for h in &hits { turn.allow(&h.url); }
-    t::hits_text(&q, &hits)
+    t::hits_text(&q, &hits) + note
 }
 
 fn read(url: &str, turn: &mut Turn) -> String {
@@ -134,4 +155,6 @@ mod tests {
         println!("PC\n{}\n", pc.chars().take(300).collect::<String>());
         assert!(pc.to_lowercase().contains("windows"), "{pc}");
     }
+
+
 }

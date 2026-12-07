@@ -4,6 +4,7 @@ use super::{actions_view, attach_win, bubbles, chip_menu, cli, code, history_vie
 use crate::core::{config::*, history, keys, memory, need, protocol::*, Msg};
 use std::cell::Cell;
 
+mod context;
 mod hotkeys;
 mod input;
 mod paint;
@@ -50,6 +51,8 @@ const ID_RESIZED: usize = 5;
 const ID_ZOOMED: usize = 6;
 /// Shortly after LitePilot closes: puts back a window that closing it minimised (see `hide`).
 const ID_CLOSE_CHECK: usize = 7;
+/// Redraws the model chip while a local model loads (its bar fills).
+pub(crate) const ID_LOADBAR: usize = 8;
 
 thread_local! {
     /// The other windows on screen just before LitePilot closed.
@@ -391,6 +394,8 @@ fn chip_label(p: &Profile) -> String {
         ("meta", true) => "META".into(),
         ("meta", false) => p.model.trim_start_matches("muse-").split('-').next().unwrap_or(&p.model).to_uppercase(),
         (_, true) => p.name.clone(),
+        // A local model by its short name ("Gemma 4 12B QAT"), not its file path.
+        (_, false) if crate::core::local::is_builtin(&p.base_url) => crate::core::models::load(&app().data, &p.id).into_iter().find(|m| m.id == p.model).map_or_else(|| p.model.rsplit('/').next().unwrap_or(&p.model).trim_end_matches(".gguf").to_string(), |m| m.name),
         // A Muse model through Meta's API reads as it does in the menu ("Spark 1.3 Contributor").
         (_, false) if p.model.starts_with("muse-") => cli::muse_label(&p.model),
         (_, false) => p.model.clone(),
@@ -505,7 +510,8 @@ pub fn update_header() {
     set_text(a.header, &chip);
     // The full account, model, and effort, plus the keys that change them, are in the tooltip.
     let k = |id: &str| keys::resolve(&a.cfg.keys).into_iter().find(|x| x.0 == id).map_or(String::new(), |x| keys::format(&x.1));
-    let tip = w(&format!("{}\nMenu: {}   Next model: {}   Next effort: {}", profile_label(a.cfg.active_profile()), k("model_menu"), k("next_model"), k("next_effort")));
+    let ctx = context::tip_line().map_or(String::new(), |l| format!("\n{l}"));
+    let tip = w(&format!("{}{ctx}\nMenu: {}   Next model: {}   Next effort: {}", profile_label(a.cfg.active_profile()), k("model_menu"), k("next_model"), k("next_effort")));
     unsafe {
         if !a.tip.is_null() {
             let t = tip_info(a, a.header, &tip);
@@ -570,11 +576,17 @@ fn tip_close_hit(x: i32, y: i32) -> bool {
     c.right > c.left && x >= c.left && x < c.right && y >= c.top && y < c.bottom
 }
 
+/// Room for the context ring on the model chip, at 96 DPI.
+pub(super) const RING_W: i32 = 18;
+
 /// Fits the button to its text, so the hover highlight hugs the label.
 fn fit_header() {
     let a = app();
     unsafe {
-        let text = w(&get_text(a.header));
+        // While a local model loads, room for its percentage after the name.
+        let p = a.cfg.active_profile();
+        let loading = crate::core::local::is_builtin(&p.base_url) && super::local::loading(&p.model).is_some();
+        let text = w(&if loading { format!("{}  99%", get_text(a.header)) } else { get_text(a.header) });
         let hdc = GetDC(a.header);
         let old = SelectObject(hdc, if a.small_font.is_null() { a.font } else { a.small_font } as _);
         let mut sz = SIZE { cx: 0, cy: 0 };
@@ -584,12 +596,14 @@ fn fit_header() {
         let mut r: RECT = std::mem::zeroed();
         GetWindowRect(a.header, &mut r);
         let pad = 20 * GetDpiForWindow(a.header).max(96) as i32 / 96;
-        let logo = if chip_logo(a).is_some() { 20 * GetDpiForWindow(a.header).max(96) as i32 / 96 } else { 0 };
+        let logo = if chip_logo(a).is_some() { 20 * GetDpiForWindow(a.header).max(96) as i32 / 96 } else { 0 }
+            // The context ring after the name (local models).
+            + if !loading && context::context().is_some() { RING_W * GetDpiForWindow(a.header).max(96) as i32 / 96 } else { 0 };
         SetWindowPos(a.header, std::ptr::null_mut(), 0, 0, sz.cx + pad + logo, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         // The input takes the rest of the pill between the chip and the icons.
         let mut hb: RECT = std::mem::zeroed();
         GetWindowRect(if a.cfg.dictation { a.mic_btn } else { a.btn }, &mut hb);
-        let logo_w = if chip_logo(a).is_some() { 20 * GetDpiForWindow(a.hwnd).max(96) as i32 / 96 } else { 0 };
+        let logo_w = logo;
         let mut tl = POINT { x: r.left + sz.cx + pad + logo_w, y: 0 };
         let mut hl = POINT { x: hb.left, y: 0 };
         ScreenToClient(a.hwnd, &mut tl);
@@ -1031,6 +1045,8 @@ fn send() {
     set_text(a.input, "");
     // "remember that ..." and "forget ..." are handled here and never reach the model.
     if let Some(cmd) = memory::parse_command(&typed) { return memory_command(cmd); }
+    // "/compact": a local model's older messages are summarized now.
+    if typed.eq_ignore_ascii_case("/compact") { context::compact(false); return; }
     // Attached files are marked in the message after what was typed.
     let text = [typed, thumbs::take()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
     send_text(text);
@@ -1040,6 +1056,8 @@ fn send() {
 pub(super) fn send_text(text: String) {
     let a = app();
     if a.streaming { return; }
+    // A summary of the older messages is being written: this message goes right after it.
+    if context::busy() { return context::wait_with(text); }
     let (last_user, att) = (text.clone(), a.data.join("attachments"));
     let user = Msg::new("user", text);
     let _ = history::append(&a.chat, &user);
@@ -1116,6 +1134,12 @@ pub(super) fn send_text(text: String) {
             if let Some(m) = msgs.last_mut().filter(|m| m.role == "user" && !extra.trim().is_empty()) { m.text += &format!("\n\n{}", extra.trim_start()); }
             let (f, base) = crate::core::models::route(&data, &p.id, &p.model, f, &p.base_url);
             let effort = crate::core::models::effective_effort(&data, &p.id, &p.model, &p.effort);
+            // A built-in local model: start the engine with it first (downloading the engine once, after asking).
+            if crate::core::local::is_builtin(&p.base_url) {
+                // The bar only when the model isn't already loaded (a load is starting).
+                if super::local::running().as_deref() != Some(p.model.as_str()) { unsafe { SetTimer(hwnd as HWND, ID_LOADBAR, 150, None); } }
+                if let Err(e) = super::local::ensure(&p.model, &|s| sink(Event::Phase(s.into()))) { return sink(Event::Error(e)); }
+            }
             api_turn(f, &base, &p.model, &secrets::get(&p.id), &msgs, &att, &system, &effort, pick, search, &cancel, &sink);
         }
     });
@@ -1176,6 +1200,9 @@ fn finish(a: &mut App) {
     if !a.visible {
         a.msgs = Vec::new();
         a.loaded = false;
+    } else if a.msgs.last().is_some_and(|m| m.role != "error") {
+        // A local model's context nearly full: the older messages are summarized now, before the next message.
+        context::after_reply();
     }
 }
 
@@ -1228,7 +1255,7 @@ fn api_turn(f: ApiFormat, base: &str, model: &str, key: &str, msgs: &[Msg], att:
     let users: Vec<&str> = msgs.iter().filter(|m| m.role == "user").map(|m| m.text.as_str()).collect();
     let mut turn = super::tools::Turn::new(&users);
     let mut after: Vec<serde_json::Value> = vec![];
-    let (mut with_tools, mut asked, mut round) = (true, false, 0);
+    let (mut with_tools, mut asked, mut round, mut nudged) = (true, false, 0, false);
     let mut sys = system.to_string();
     sink(Event::Phase("Waiting for reply".into()));
     loop {
@@ -1280,6 +1307,15 @@ fn api_turn(f: ApiFormat, base: &str, model: &str, key: &str, msgs: &[Msg], att:
         }
         let a = acc.into_inner();
         let calls = a.calls();
+        // A thinking model (Gemma, Qwen) sometimes writes its whole answer in its private reasoning and sends an empty
+        // reply after reading tool results: it's asked once more for the answer itself.
+        if calls.is_empty() && !last && !nudged && !after.is_empty() && a.text.trim().is_empty() {
+            nudged = true;
+            sys += "
+
+Now write your answer for the user as normal text, using the tool results above.";
+            continue;
+        }
         if calls.is_empty() || last {
             if a.text.trim().is_empty() { sink(Event::Text("I couldn't finish looking that up. Try asking in other words.".into())); }
             return sink(Event::Done);
@@ -1366,6 +1402,7 @@ fn on_event(gen: u64, e: Event) {
         Event::Status(t) => add_step(a, t),
         Event::Phase(t) => set_phase(a, t),
         Event::Tokens(n) => a.tally.add(n),
+        Event::Context(n) => context::reported(n),
         // Tool-call pieces and reasoning are used by the API account's tool loop and never reach the window.
         Event::ToolDelta { .. } | Event::Reasoning(_) => {}
         Event::Done => { a.tried.clear(); finish(a) }
@@ -1379,10 +1416,12 @@ fn on_event(gen: u64, e: Event) {
             }
             finish(a);
             if a.visible {
-                let m = Msg::new("error", t);
+                let m = Msg::new("error", t.clone());
                 stream_in(a.view, text_len(a.view), &message_rtf(a, &m, false));
                 scroll_bottom(a.view);
                 a.msgs.push(m);
+                // Too long for a local model's context: older messages are summarized and the message sent again.
+                context::too_long(&t);
             }
         }
     }
@@ -1506,8 +1545,21 @@ pub fn show_note(text: &str) { note(text.to_string()); }
 pub fn changed_profile() {
     save_config();
     update_header();
+    preload_local();
     note(format!("Now using {}", profile_label(app().cfg.active_profile())));
 }
+
+/// A local model was picked: load it now, with the bar in the chip showing how far along it is.
+pub fn preload_local() {
+    let a = app();
+    let p = a.cfg.active_profile();
+    if !crate::core::local::is_builtin(&p.base_url) || p.model.is_empty() { return; }
+    super::local::preload(&p.model);
+    watch_loading();
+}
+
+/// Keeps the chip redrawing while a local model loads (also when a message started the load).
+pub fn watch_loading() { unsafe { SetTimer(app().hwnd, ID_LOADBAR, 150, None); } }
 
 pub fn model_list(p: &Profile) -> Vec<(String, String)> {
     if p.kind == "claude" {
@@ -1568,6 +1620,16 @@ pub fn find_models(p: &Profile, key: &str, data: &std::path::Path) -> Result<Vec
     // Why a list failed is kept next to the list (never the key: anything key-like is blanked), for Settings and for fixing it.
     let why = data.join(format!("models-error-{}.txt", p.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()));
     let fail = |e: String| { let _ = std::fs::write(&why, crate::core::diag::redact(&e)); Err(e) };
+    // Built-in local models: the GGUF files on this PC, no server needed to list them.
+    if crate::core::local::is_builtin(&p.base_url) {
+        let list: Vec<models::Found> = super::local::models().into_iter().map(|g| models::Found {
+            vendor: models::vendor(&g.name, None), id: g.id, name: g.name, format: ApiFormat::OpenAi, base: crate::core::local::BASE_URL.into(), efforts: Some(vec![]),
+        }).collect();
+        if list.is_empty() { return fail("No GGUF model files were found. Download models with LM Studio, or put .gguf files in LitePilot's models folder.".into()); }
+        let _ = std::fs::remove_file(&why);
+        models::save(data, &p.id, &list);
+        return Ok(list);
+    }
     let body = match http::get_text(&models::list_url(&p.base_url), &headers) { Ok(b) => b, Err(e) => return fail(e) };
     let list = models::parse(&body, f, &p.base_url);
     if list.is_empty() {
@@ -1581,6 +1643,8 @@ pub fn find_models(p: &Profile, key: &str, data: &std::path::Path) -> Result<Vec
 /// Quietly refreshes an API account's saved model list if it is old or missing (the model menu calls this when it opens).
 pub fn refresh_models_if_stale(p: &Profile) {
     if p.is_login() || p.base_url.is_empty() { return; }
+    // Local models: the files on disk, looked at again each time (new downloads show up, deleted ones go).
+    if crate::core::local::is_builtin(&p.base_url) { let a = app(); if super::local::sync_profile(&mut a.cfg, &a.data) { save_config(); } return; }
     let (p, data, key) = (p.clone(), app().data.clone(), secrets::get(&p.id));
     if !crate::core::models::stale(&data, &p.id) { return; }
     std::thread::spawn(move || { let _ = find_models(&p, &key, &data); });
@@ -1829,7 +1893,9 @@ pub fn run(show_now: bool) {
         RegisterClassW(&wc);
 
         let data = data_dir();
-        let cfg = Config::load(&data.join("config.json"));
+        let mut cfg = Config::load(&data.join("config.json"));
+        // Local models on this PC (LM Studio's and others) appear by themselves in the model menu.
+        if super::local::sync_profile(&mut cfg, &data) { let _ = cfg.save(&data.join("config.json")); }
         // On by default: make sure the Run entry exists (and points at this exe) unless the user turned it off.
         if cfg.start_with_windows { set_autostart(true); }
         let th = theme(&cfg);
@@ -1985,4 +2051,42 @@ mod api_tools_live {
             chat.push(Msg::new("assistant", text.into_inner()));
         }
     }
+
+    /// The built-in local engine end to end: lists the GGUF files, downloads llama-server if missing, loads a model
+    /// (LP_LOCAL picks one by name, default the first Gemma) and gets a reply with tools on.
+    #[test]
+    #[ignore = "downloads llama.cpp and loads a real local model"]
+    fn local_model_replies() {
+        let data = crate::windows::util::data_dir();
+        let mut p = Config::default().active_profile().clone();
+        p.id = "local-test".into(); p.kind = "openai".into(); p.base_url = crate::core::local::BASE_URL.into();
+        let list = find_models(&p, "", &data).expect("models");
+        println!("MODELS: {:?}", list.iter().map(|m| &m.name).collect::<Vec<_>>());
+        let want = std::env::var("LP_LOCAL").unwrap_or_else(|_| "gemma".into()).to_lowercase();
+        p.model = list.iter().find(|m| m.name.to_lowercase().contains(&want)).expect("that model").id.clone();
+        let steps = RefCell::new(Vec::<String>::new());
+        let t0 = std::time::Instant::now();
+        crate::windows::local::ensure(&p.model, &|s| steps.borrow_mut().push(s.into())).expect("engine");
+        println!("LOADED in {:?}: {:?}", t0.elapsed(), steps.borrow());
+        let qs = std::env::var("LP_Q").unwrap_or_else(|_| "What is 17 * 23? Then tell me how much free space is on my C: drive.".into());
+        let q = qs.as_str();
+        let web = std::env::var("LP_Q").is_ok();
+        let pick = crate::core::tools::pick(&[q], web);
+        let text = RefCell::new(String::new());
+        let mut m = Msg::new("user", q);
+        let extra = format!("{}{}", api_extras(q, "local"), crate::core::tools::usage(&pick));
+        if !extra.trim().is_empty() { m.text += &format!("
+
+{}", extra.trim_start()); }
+        api_turn(ApiFormat::OpenAi, crate::core::local::BASE_URL, &p.model, "", &[m], &data.join("attachments"), crate::core::tools::ASK, "", pick, web, &Cancel::default(), &|e| match e {
+            Event::Text(t) => text.borrow_mut().push_str(&t),
+            Event::Status(s) => steps.borrow_mut().push(s),
+            Event::Error(m) => steps.borrow_mut().push(format!("ERROR {m}")),
+            _ => {}
+        });
+        println!("STEPS: {:?}
+A: {}", steps.borrow(), text.borrow());
+        assert!(!text.borrow().trim().is_empty());
+    }
+
 }

@@ -115,6 +115,15 @@ pub(super) fn set_toggle(h: HWND, st: &mut St, t: Tog, on: bool) {
             st.status = "Saved.".into();
         }
         Tog::TidyAuto => { a.cfg.tidy_auto = on; app::save_config(); st.status = "Saved.".into(); }
+        Tog::LocalShow => {
+            if let (Some(m), Some(p)) = (local_sel(), crate::windows::local::profile(&a.cfg).cloned()) {
+                let mut hide = crate::core::models::hidden(&a.data, &p.id);
+                hide.retain(|x| *x != m.id);
+                if !on { hide.push(m.id); }
+                crate::core::models::set_hidden(&a.data, &p.id, &hide);
+                st.status = "Saved.".into();
+            }
+        }
     }
     let _ = h;
     rebuild(st);
@@ -141,6 +150,20 @@ pub(super) fn step_pick(h: HWND, st: &mut St, p: Pick, dir: i32) {
         Pick::TidyModel => {
             if let Some(ch) = tidy::choices(&a.cfg.profiles).get(i).cloned() { a.cfg.tidy_profile = ch.0; a.cfg.tidy_model = ch.1; app::save_config(); st.status = "Saved.".into(); }
         }
+        Pick::LocalDevice | Pick::LocalLayers | Pick::LocalCtx | Pick::LocalFlash => {
+            let Some(m) = local_sel() else { return };
+            let mut ls = crate::core::local::Settings::load(&a.data);
+            let mut o = ls.opts(&m.id);
+            match p {
+                Pick::LocalDevice => { if let Some(d) = device_choices().0.get(i) { o.device = d.clone(); } }
+                Pick::LocalLayers => o.layers = crate::core::local::LAYER_STEPS[i],
+                Pick::LocalCtx => o.ctx = crate::core::local::CTX_STEPS[i],
+                _ => o.flash = crate::core::local::FLASH[i].into(),
+            }
+            ls.set_opts(&m.id, o);
+            st.status = if ls.save(&a.data) { "Saved. The next message loads the model with this.".into() } else { "Couldn't save the model settings.".into() };
+            rebuild(st);
+        }
         Pick::MemMode => {
             // One choice for every account; API-key accounts have no engine and fall back to Local.
             for p in a.cfg.profiles.iter_mut() { p.memory = memory::MODES[i].1.into(); }
@@ -158,6 +181,12 @@ pub(super) fn commit_edit(h: HWND, st: &mut St) {
         Field::ApiUrl => st.api[1] = text,
         Field::ApiModel => st.api[2] = text,
         Field::ApiKey => st.api[3] = text,
+        Field::SearchKey => {
+            let k = text.trim();
+            if k.is_empty() { st.status = "Nothing typed, so the key wasn't changed.".into(); }
+            else if secrets::set(crate::core::tools::SEARCH_KEY, k) { st.status = "Saved. Web searches now use Brave Search.".into(); }
+            else { st.status = "Couldn't save your key to Credential Manager.".into(); }
+        }
         Field::Custom(i) => {
             let t = text.trim().to_string();
             if parse_hex(&t).is_none() { st.status = "Enter colors like #26303A.".into(); return; }
@@ -184,12 +213,12 @@ pub(super) fn start_edit(st: &mut St, f: Field) {
         Field::ApiName => st.api[0].clone(),
         Field::ApiUrl => st.api[1].clone(),
         Field::ApiModel => st.api[2].clone(),
-        Field::ApiKey => String::new(),
+        Field::ApiKey | Field::SearchKey => String::new(),
         Field::Custom(i) => app().cfg.custom[i].clone(),
         Field::Hotkey | Field::MemAdd | Field::Passphrase => String::new(),
     };
     st.edit = Some((f, cur));
-    st.status = if f == Field::Passphrase { "Type the passphrase, then press Enter.".into() } else if f == Field::ApiKey { "Type or paste your key, then press Enter.".into() } else { "Type, then press Enter. Esc cancels.".into() };
+    st.status = if f == Field::Passphrase { "Type the passphrase, then press Enter.".into() } else if matches!(f, Field::ApiKey | Field::SearchKey) { "Type or paste your key, then press Enter.".into() } else { "Type, then press Enter. Esc cancels.".into() };
 }
 
 pub(super) fn run(h: HWND, st: &mut St, r: Run) {
@@ -229,6 +258,11 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
             rebuild(st);
         }
         Run::ApiRemove => api_remove(st),
+        Run::SearchKeyRemove => {
+            secrets::delete(crate::core::tools::SEARCH_KEY);
+            st.status = "Removed. Web searches read search pages again.".into();
+            rebuild(st);
+        }
         Run::MemClear => {
             if !st.clear_armed { st.clear_armed = true; st.status = "Press Enter again to clear every memory.".into(); }
             else if memory_store::save(&app::mem_dir(), &[]) { st.mem.clear(); st.clear_armed = false; st.status = "All memories cleared.".into(); app::forget_memory_undo(); }
@@ -331,6 +365,46 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
             }
             rebuild(st);
         }
+        Run::LocalUse | Run::LocalUseModel => {
+            let a = app();
+            if crate::windows::local::sync_profile(&mut a.cfg, &a.data) { app::save_config(); }
+            let model = if r == Run::LocalUseModel { local_sel().map(|m| m.id) } else { None };
+            if let Some(p) = a.cfg.profiles.iter_mut().find(|p| crate::core::local::is_builtin(&p.base_url)) {
+                if let Some(m) = model { p.model = m; }
+                a.cfg.active = p.id.clone();
+                app::save_config();
+                app::update_header();
+                st.status = "Chats now use local models.".into();
+            }
+            rebuild(st);
+        }
+        Run::LocalUnload => {
+            st.status = if crate::windows::local::unload() { "Unloaded. Its memory is free again.".into() } else { "Nothing was loaded.".into() };
+            rebuild(st);
+        }
+        Run::LocalAddDir => unsafe { PostMessageW(h, WM_LOCALDIR, 0, 0); },
+        Run::LocalRescan => {
+            let a = app();
+            if crate::windows::local::sync_profile(&mut a.cfg, &a.data) { app::save_config(); app::update_header(); }
+            st.status = format!("{} models found.", crate::windows::local::models().len());
+            rebuild(st);
+        }
+        Run::LocalEngine => {
+            st.status = "Downloading the engine\u{2026}".into();
+            let hv = h as usize;
+            std::thread::spawn(move || {
+                let m = match crate::windows::local::install_now() { Ok(()) => { crate::windows::local::scan_devices(); "The engine is ready.".to_string() } Err(e) => e };
+                unsafe { PostMessageW(hv as HWND, WM_REBUILD, 0, Box::into_raw(Box::new(m)) as isize); }
+            });
+        }
+        Run::LocalReset => {
+            if let Some(m) = local_sel() {
+                let mut ls = crate::core::local::Settings::load(&app().data);
+                ls.set_opts(&m.id, crate::core::local::Opts::default());
+                st.status = if ls.save(&app().data) { "Back to the defaults.".into() } else { "Couldn't save the model settings.".into() };
+            }
+            rebuild(st);
+        }
         Run::KeysReset => { app().cfg.keys.clear(); app::save_config(); app::update_header(); st.status = "All shortcuts are back to their defaults.".into(); rebuild(st); }
     }
 }
@@ -380,6 +454,8 @@ pub(super) fn activate(h: HWND, st: &mut St) {
         Kind::Key(_) => { if let Kind::Key(i) = r.kind { st.capture = Some(Cap::Key(i)); st.status = "Press the new keys. Esc cancels, Backspace clears.".into(); } }
         Kind::MemItem(_) => { st.status = "Press Delete to remove it.".into(); }
         Kind::ModelShow(i) => toggle_model(st, i),
+        Kind::LocalItem(i) => { set_local_sel(st, i); goto(st, Page::LocalModel, 0); }
+        Kind::LocalDir(_) => { st.status = "Press Delete to remove it from the list. The files stay.".into(); }
         Kind::Info | Kind::Hint | Kind::Preview => {}
     }
 }
@@ -390,10 +466,20 @@ pub(super) fn go_back(h: HWND, st: &mut St) {
     if st.page == Page::Home { unsafe { PostMessageW(h, WM_CLOSE, 0, 0); } return; }
     // Back lands on the item that was opened, one level up.
     let from = st.page;
-    let parent = if from == Page::Models { Page::Api } else if from == Page::Api { Page::Subs } else if from == Page::Keys { Page::Startup } else if matches!(from, Page::ChatMem | Page::Backup) { Page::Data } else if matches!(from, Page::Login(_)) { Page::Subs } else if matches!(from, Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits) { Page::ChatMem } else { Page::Home };
+    let parent = if from == Page::LocalModel { Page::Local } else if from == Page::Local { Page::Subs } else if from == Page::Models { Page::Api } else if from == Page::Api { Page::Subs } else if from == Page::Keys { Page::Startup } else if matches!(from, Page::ChatMem | Page::Backup) { Page::Data } else if matches!(from, Page::Login(_)) { Page::Subs } else if matches!(from, Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits) { Page::ChatMem } else { Page::Home };
     if parent == Page::ChatMem { st.mem = memory_store::load(&app::mem_dir()); }
     let sel = rows_for(parent, st, "").iter().filter(|r| r.kind.selectable()).position(|r| matches!(r.kind, Kind::Nav(p) if p == from)).unwrap_or(0);
     goto(st, parent, sel);
+}
+
+/// Takes one of the user's model folders off the list (the files stay).
+pub(super) fn local_remove_dir(st: &mut St, i: usize) {
+    let a = app();
+    let mut ls = crate::core::local::Settings::load(&a.data);
+    if i < ls.dirs.len() { ls.dirs.remove(i); }
+    st.status = if ls.save(&a.data) { "Removed from the list. The files are still there.".into() } else { "Couldn't save the folder list.".into() };
+    if crate::windows::local::sync_profile(&mut a.cfg, &a.data) { app::save_config(); app::update_header(); }
+    rebuild(st);
 }
 
 /// Whether the model at `i` in this account's list shows in the model menu.

@@ -59,6 +59,10 @@ fn account_badge(k: Kind) -> Option<(String, bool)> {
             Some(false) => ("Not signed in".into(), false),
             None => ("Checking\u{2026}".into(), false),
         }),
+        Kind::Nav(Page::Local) => {
+            let n = crate::windows::local::models().len();
+            Some(if n == 0 { ("None found".into(), false) } else { (format!("{n} found"), true) })
+        }
         Kind::Nav(Page::Api) => {
             let n = api_profiles().iter().filter(|p| signin::usable(p)).count();
             Some(if n == 0 { ("No key".into(), false) } else { (format!("{n} connected"), true) })
@@ -265,7 +269,7 @@ pub(super) unsafe fn paint(h: HWND, dc: HDC, st: &mut St) {
         let editing = st.edit.as_ref().filter(|(fd, _)| matches!(r.kind, Kind::Field(x) if x == *fd));
         let capturing = match (r.kind, st.capture) { (Kind::Field(Field::Hotkey), Some(Cap::Hotkey)) => true, (Kind::Key(i), Some(Cap::Key(j))) => i == j, _ => false };
         match r.kind {
-            Kind::Nav(_) | Kind::Jump(..) => {
+            Kind::Nav(_) | Kind::Jump(..) | Kind::LocalItem(_) => {
                 text(dc, f.icon, "\u{E76C}", RECT { left: rx - s(16), top: rr.top, right: rx, bottom: rr.bottom }, a.theme.muted, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 right = rx - s(20);
                 if st.page == Page::Subs { if let Some((label, on)) = account_badge(r.kind) { right = badge(dc, &f, &label, on, right - s(6), rr) - s(10); } }
@@ -297,7 +301,7 @@ pub(super) unsafe fn paint(h: HWND, dc: HDC, st: &mut St) {
                     let _ = ci;
                 }
                 let rx = swatch_left.unwrap_or(rx);
-                let shown = if let Some(l) = live { l } else if capturing { "Press keys\u{2026}".to_string() } else if let Some((_, t)) = editing { if matches!(fd, Field::ApiKey | Field::Passphrase) { "\u{2022}".repeat(t.chars().count().min(24)) + "\u{258F}" } else { format!("{t}\u{258F}") } } else {
+                let shown = if let Some(l) = live { l } else if capturing { "Press keys\u{2026}".to_string() } else if let Some((_, t)) = editing { if matches!(fd, Field::ApiKey | Field::SearchKey | Field::Passphrase) { "\u{2022}".repeat(t.chars().count().min(24)) + "\u{258F}" } else { format!("{t}\u{258F}") } } else {
                     let v = field_value(fd, st);
                     if v.is_empty() { "empty".to_string() } else { v }
                 };
@@ -321,12 +325,12 @@ pub(super) unsafe fn paint(h: HWND, dc: HDC, st: &mut St) {
                     else { for part in k.split('+').collect::<Vec<_>>().iter().rev() { right = cap(dc, &f, part, right, rr) - s(4); } }
                 }
             }
-            Kind::MemItem(_) => { right = cap(dc, &f, "Del", rx, rr) - s(8); }
+            Kind::MemItem(_) | Kind::LocalDir(_) => { right = cap(dc, &f, "Del", rx, rr) - s(8); }
             Kind::Run(_) | Kind::Info | Kind::Hint | Kind::Preview => {}
         }
         // Title and the line under it.
         let tr = RECT { left: rr.left + s(46), top: rr.top, right: right.max(rr.left + s(120)), bottom: rr.bottom };
-        let primary = matches!(r.kind, Kind::Run(Run::SignIn | Run::ApiSave));
+        let primary = matches!(r.kind, Kind::Run(Run::SignIn | Run::ApiSave | Run::LocalUse | Run::LocalUseModel));
         let danger = matches!(r.kind, Kind::Run(Run::MemClear | Run::EngineClear | Run::DataWipe(_)));
         let tcol = if danger { DANGER } else if primary { a.theme.accent } else { a.theme.text };
         if r.sub.is_empty() {
@@ -427,7 +431,7 @@ pub(super) unsafe fn paint(h: HWND, dc: HDC, st: &mut St) {
             Some(Kind::Pick(_)) => vec![("\u{2191}\u{2193}", "move"), ("\u{2190}\u{2192}", "change"), ("Esc", "back")],
             Some(Kind::Field(_)) => vec![("\u{2191}\u{2193}", "move"), ("Enter", "edit"), ("Esc", "back")],
             Some(Kind::Key(_)) => vec![("\u{2191}\u{2193}", "move"), ("Enter", "change keys"), ("Del", "clear"), ("Esc", "back")],
-            Some(Kind::MemItem(_)) => vec![("\u{2191}\u{2193}", "move"), ("Del", "delete"), ("Esc", "back")],
+            Some(Kind::MemItem(_) | Kind::LocalDir(_)) => vec![("\u{2191}\u{2193}", "move"), ("Del", "delete"), ("Esc", "back")],
             _ if st.page == Page::Home => vec![("\u{2191}\u{2193}", "move"), ("Enter", "open"), ("type", "to search"), ("Esc", "close")],
             _ => vec![("\u{2191}\u{2193}", "move"), ("Enter", "choose"), ("Esc", "back")],
         } };

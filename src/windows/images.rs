@@ -557,6 +557,29 @@ pub unsafe fn spinner(dc: HDC, cx: f32, cy: f32, r: f32, width: f32, head_deg: f
     true
 }
 
+/// A small, anti-aliased progress ring: a faint full track and an arc from 12 o'clock, clockwise, for `pct` percent.
+/// Returns false if GDI+ isn't available.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn ring(dc: HDC, cx: f32, cy: f32, r: f32, width: f32, pct: f32, track: u32, color: u32) -> bool {
+    let Some(a) = api() else { return false };
+    let argb = |c: u32, alpha: u32| (alpha << 24) | ((c & 255) << 16) | (c & 0xFF00) | ((c >> 16) & 255);
+    let mut g = std::ptr::null_mut();
+    if (a.graphics)(dc, &mut g) != 0 { return false; }
+    (a.smoothing)(g, 4);
+    let arc = |col: u32, alpha: u32, from: f32, sweep: f32, round: bool| {
+        let mut pen = std::ptr::null_mut();
+        (a.new_pen)(argb(col, alpha), width, 0, &mut pen);
+        if round { (a.pen_caps)(pen, 2, 2, 0); }
+        (a.draw_arc)(g, pen, cx - r, cy - r, 2.0 * r, 2.0 * r, from, sweep);
+        (a.delete_pen)(pen);
+    };
+    arc(track, 0xFF, 0.0, 359.9, false);
+    let sweep = pct.clamp(0.0, 100.0) * 3.6;
+    if sweep > 0.5 { arc(color, 0xFF, -90.0, sweep.min(359.9), sweep < 359.0); }
+    (a.delete_graphics)(g);
+    true
+}
+
 /// A round, anti-aliased arrow button: a softly translucent disc with a thin rounded chevron.
 unsafe fn arrow_button(dc: HDC, r: &RECT, left: bool, disc: u32, fg: u32) {
     let Some(a) = api() else { return };

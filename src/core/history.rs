@@ -14,6 +14,14 @@ pub fn append(path: &Path, m: &Msg) -> std::io::Result<()> {
     writeln!(f, "{}", json!({"role": m.role, "text": m.text}))
 }
 
+/// Writes the whole chat again (a summary was put in among the messages): to a new file first, then swapped in.
+pub fn save_all(path: &Path, msgs: &[Msg]) -> std::io::Result<()> {
+    let tmp = path.with_extension("jsonl.tmp");
+    let body: String = msgs.iter().map(|m| json!({"role": m.role, "text": m.text}).to_string() + "\n").collect();
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Removes the last saved message by trimming the file, without reading the rest into messages.
 pub fn drop_last(path: &Path) -> std::io::Result<()> {
     let s = std::fs::read(path)?;

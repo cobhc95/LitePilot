@@ -12,6 +12,8 @@ pub enum Event {
     Phase(String),
     /// This message's own tokens in a model call (new input and output; history re-read from cache left out).
     Tokens(u64),
+    /// How full the model's context was after a call: everything it read and wrote (local models).
+    Context(u64),
     Done,
     Error(String),
     /// A piece of a tool call the model is making (API accounts): which call, and any of its id, name and
@@ -93,8 +95,9 @@ pub fn parse_sse_all(f: ApiFormat, data: &str) -> Vec<Event> {
                     out.push(piece(c["index"].as_u64().map_or(i, |x| x as usize), &c["id"], &c["function"]["name"], &c["function"]["arguments"]));
                 }
             }
-            if out.is_empty() { return parse_sse(f, data).into_iter().collect(); }
-            out.extend(parse_sse(f, data).filter(|e| matches!(e, Event::Text(_))));
+            if out.is_empty() { out.extend(parse_sse(f, data)); } else { out.extend(parse_sse(f, data).filter(|e| matches!(e, Event::Text(_)))); }
+            // The context in use: the whole prompt (cached part too) plus what was written.
+            if let Some(n) = v["usage"]["total_tokens"].as_u64() { out.push(Event::Context(n)); }
             out
         }
         ApiFormat::Anthropic => match v["type"].as_str() {
@@ -304,6 +307,12 @@ pub fn request_turns(msgs: &[Msg]) -> Vec<Msg> {
     let mut failed = false;
     for (i, m) in msgs.iter().enumerate() {
         match m.role.as_str() {
+            // Older turns were summarized: the model gets the summary in their place.
+            "summary" => {
+                out.clear();
+                out.push(Msg::new("user", super::compact::lead(&m.text)));
+                failed = false;
+            }
             "user" => {
                 failed = msgs.get(i + 1).is_some_and(|n| n.role == "error");
                 if !failed {
@@ -427,6 +436,7 @@ mod tests {
     fn usage_is_reported() {
         assert_eq!(parse_sse(ApiFormat::OpenAi, r#"{"choices":[],"usage":{"total_tokens":1500,"prompt_cache_hit_tokens":1200,"prompt_cache_miss_tokens":200}}"#), Some(Event::Tokens(300)));
         assert_eq!(parse_sse(ApiFormat::OpenAi, r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}"#), Some(Event::Tokens(12)));
+        assert_eq!(parse_sse_all(ApiFormat::OpenAi, r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}"#), vec![Event::Tokens(12), Event::Context(12)]);
         assert_eq!(parse_sse(ApiFormat::Anthropic, r#"{"type":"message_delta","usage":{"output_tokens":7}}"#), Some(Event::Tokens(7)));
     }
     #[test]

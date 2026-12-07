@@ -197,8 +197,11 @@ fn load_models() -> Vec<Row> {
     let mut v: Vec<Row> = vec![];
     // API accounts list what their key can use (found when the key was saved), but only the active one is shown.
     // Other logins' models show only while signed in.
-    for p in a.cfg.profiles.iter().filter(|p| p.id == active || (p.is_login() && super::signin::usable(p))) {
-        if !p.is_login() { app::refresh_models_if_stale(p); }
+    // Local models on this PC are always listed, whichever account is in use.
+    if let Some(lp) = super::local::profile(&a.cfg).cloned() { app::refresh_models_if_stale(&lp); }
+    let a = app();
+    for p in a.cfg.profiles.iter().filter(|p| p.id == active || (p.is_login() && super::signin::usable(p)) || crate::core::local::is_builtin(&p.base_url)) {
+        if !p.is_login() && !crate::core::local::is_builtin(&p.base_url) { app::refresh_models_if_stale(p); }
         // Another account's Default means nothing out of context, so only real models are offered from it.
         let other = p.id != active;
         if p.is_login() {
@@ -219,6 +222,9 @@ fn load_models() -> Vec<Row> {
     v.sort_by_key(|m| (m.3 != active, if m.4.is_empty() && app().cfg.profiles.iter().any(|p| p.id == m.3 && p.is_login()) { rank(&m.0) } else { 0 }));
     v
 }
+
+/// True for the Local models account.
+fn is_local(id: &str) -> bool { app().cfg.profiles.iter().any(|p| p.id == id && crate::core::local::is_builtin(&p.base_url)) }
 
 /// An account's display name ("Claude", "ChatGPT").
 fn account_name(id: &str) -> String {
@@ -247,7 +253,7 @@ impl Menu {
         let active = &app().cfg.active;
         self.models.iter().enumerate().filter(|(_, m)| {
             // Other accounts' models show only while you type ("haiku" from the ChatGPT account).
-            if words.is_empty() && m.3 != *active { return false; }
+            if words.is_empty() && m.3 != *active && !is_local(&m.3) { return false; }
             let hay = format!("{} {} {}", m.0, m.1, m.4).to_lowercase();
             words.iter().all(|w| hay.contains(w.as_str()))
         }).map(|(i, _)| i).collect()
@@ -681,7 +687,7 @@ unsafe fn paint(h: HWND, dc: HDC, m: &Menu) {
         let idx = m.items.iter().position(|x| x == it).unwrap_or(0);
         if m.starts_others(idx) {
             let o = SelectObject(dc, a.small_font() as _);
-            text(dc, "Other accounts", RECT { left: r.left + s(12), top: r.top - s(22), right: r.right, bottom: r.top - s(2) }, a.theme.muted, DT_LEFT);
+            text(dc, if m.items.get(idx).is_some_and(|it| matches!(it, Item::Model(i) if is_local(&m.models[*i].3))) { "On this PC" } else { "Other accounts" }, RECT { left: r.left + s(12), top: r.top - s(22), right: r.right, bottom: r.top - s(2) }, a.theme.muted, DT_LEFT);
             SelectObject(dc, o);
         }
         if let Some(maker) = m.heading_at(idx) {
