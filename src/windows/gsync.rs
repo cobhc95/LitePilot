@@ -31,6 +31,8 @@ static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static STATUS: Mutex<Status> = Mutex::new(Status { busy: false, waiting: false, error: String::new() });
 static ACCESS: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 static CANCEL: AtomicBool = AtomicBool::new(false);
+/// Set by Sync now: sync without the pause that gathers a burst of saves.
+static URGENT: AtomicBool = AtomicBool::new(false);
 /// One sync at a time.
 static RUNNING: Mutex<()> = Mutex::new(());
 thread_local! { static OWN_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -42,10 +44,11 @@ pub struct Info { pub available: bool, pub signed_in: bool, pub email: String, p
 
 fn env(k: &str) -> Option<String> { std::env::var(k).ok().filter(|s| !s.is_empty()) }
 
-/// The app's OAuth client, built in from google-oauth.json (see build.rs), or one given for a test. It only
+/// The app's OAuth client, built in from google-oauth.json (see build.rs), or one given for a test (under its own
+/// names: Cargo also sets the build's LITEPILOT_GOOGLE_* values while tests run). It only
 /// names LitePilot to Google: each user signs in to their own account, and their memories go to their own Drive.
 fn client() -> (String, String) {
-    if let (Some(id), Some(s)) = (env("LITEPILOT_GOOGLE_CLIENT_ID"), env("LITEPILOT_GOOGLE_CLIENT_SECRET")) { return (id, s); }
+    if let (Some(id), Some(s)) = (env("LITEPILOT_TEST_GOOGLE_CLIENT_ID"), env("LITEPILOT_TEST_GOOGLE_CLIENT_SECRET")) { return (id, s); }
     (option_env!("LITEPILOT_GOOGLE_CLIENT_ID").unwrap_or("").to_string(), option_env!("LITEPILOT_GOOGLE_CLIENT_SECRET").unwrap_or("").to_string())
 }
 
@@ -114,7 +117,10 @@ pub fn changed(dir: &Path) {
     wake();
 }
 
-/// Syncs now (Sync now, or after signing in).
+/// Sync now: at once.
+pub fn sync_soon() { URGENT.store(true, Ordering::SeqCst); wake(); }
+
+/// Syncs a few seconds from now (after a save, signing in, or changing the options).
 pub fn wake() {
     *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
     WAKE.1.notify_all();
@@ -129,7 +135,7 @@ fn worker(data: &Path) {
             let woken = *g;
             *g = false;
             drop(g);
-            if woken { std::thread::sleep(SETTLE); *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = false; }
+            if woken && !URGENT.swap(false, Ordering::SeqCst) { std::thread::sleep(SETTLE); *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = false; }
             woken
         };
         let (auto, minutes) = options();

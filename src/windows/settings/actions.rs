@@ -292,7 +292,7 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
         }
         Run::GSignIn => { super::super::gsync::sign_in(); st.status.clear(); rebuild(st); }
         Run::GCancel => { super::super::gsync::cancel_sign_in(); st.status = "Cancelled.".into(); }
-        Run::GSyncNow => { super::super::gsync::wake(); st.status = "Syncing\u{2026}".into(); }
+        Run::GSyncNow => { super::super::gsync::sync_soon(); st.status = "Syncing\u{2026}".into(); }
         Run::GSignOut | Run::GRemove => {
             if r == Run::GRemove && !st.clear_armed { st.clear_armed = true; st.status = "Press Enter again to delete LitePilot's copy in Google Drive.".into(); return; }
             st.clear_armed = false;

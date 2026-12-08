@@ -366,6 +366,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if SYNC_SEEN.get() != gen && with(|st| st.edit.is_none()).unwrap_or(false) {
                 SYNC_SEEN.set(gen);
                 with(|st| {
+                    // "Syncing…" from Sync now gives way to the result once the sync has finished.
+                    if st.status == "Syncing\u{2026}" {
+                        let i = super::gsync::info();
+                        if !i.busy && i.last > 0 && crate::core::usage::now() - i.last < 30 { st.status = "Synced.".into(); }
+                        else if !i.busy && !i.error.is_empty() { st.status = i.error; }
+                    }
                     if matches!(st.page, Page::ChatMem | Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits | Page::Data | Page::Files) { st.mem = memory_store::load(&app::mem_dir()); }
                     if matches!(st.page, Page::ChatMem | Page::ManageMem | Page::Sync | Page::Data | Page::Files) { rebuild(st); }
                 });

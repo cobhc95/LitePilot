@@ -103,6 +103,20 @@ fn restore_disturbed() {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(app().data.join("close-check.log")) { let _ = f.write_all(log.as_bytes()); }
 }
 
+/// Windows calls this whenever another program's window becomes the active one. LitePilot remembers it, so
+/// closing LitePilot goes back to the window you used last. Remembering only the window it was opened from put
+/// that older window back in front, covering the one you had moved to since (it looked as if it had been minimised).
+unsafe extern "system" fn foreground_changed(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object != 0 { return; } // OBJID_WINDOW: the window itself
+    if returnable(h) && !cloaked(h) && GetWindow(h, GW_OWNER).is_null() && GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as isize == 0 { app().prev = h; }
+}
+
+/// Starts following which window is active (see `foreground_changed`). Runs on this thread's message loop.
+fn follow_foreground() {
+    use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
+    unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS); }
+}
+
 /// Runs the update tick soon from the message loop, never from inside another window's handler.
 pub fn update_tick_soon() { unsafe { PostMessageW(app().hwnd, WM_TIMER, ID_UPDATE, 0); } }
 thread_local! { static CARET_HIDDEN: Cell<bool> = const { Cell::new(false) }; }
@@ -2077,6 +2091,7 @@ pub fn run(show_now: bool) {
         apply_hotkeys();
         // Which accounts are signed in, so the account lists are right from the first menu.
         super::signin::refresh(&[hwnd as isize], true);
+        follow_foreground();
         // Google Drive sync of the memories, if the user turned it on.
         super::gsync::start(a.data.clone());
         // First run greets with the sign-in choices; a taken shortcut needs attention too.
