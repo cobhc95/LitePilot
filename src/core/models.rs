@@ -86,6 +86,12 @@ pub fn parse(body: &str, format: ApiFormat, base: &str) -> Vec<Found> {
         };
         // Efforts: only when the provider describes capabilities at all.
         let efforts = m["capabilities"].as_object().map(|c| {
+            // Anthropic: {"effort": {"supported": true, "low": {"supported": true}, ..., "max": {...}}}.
+            if let Some(e) = c.get("effort").filter(|e| e.is_object()) {
+                if e["supported"].as_bool() != Some(true) { return vec![]; }
+                return ["low", "medium", "high", "xhigh", "max"].iter().filter(|l| e[**l]["supported"].as_bool() == Some(true)).map(|l| l.to_string()).collect();
+            }
+            // OpenCode: {"reasoning": {"supported": true, "effort": ["low", ...]}}.
             let r = c.get("reasoning").unwrap_or(&Value::Null);
             if r["supported"].as_bool() == Some(false) || r.is_null() { return vec![]; }
             r["effort"].as_array().map(|a| a.iter().filter_map(|e| e.as_str().map(String::from)).collect()).unwrap_or_default()
@@ -207,6 +213,19 @@ mod tests {
         assert!(l[0].efforts.is_none());
         assert!(parse("not json", ApiFormat::OpenAi, "").is_empty());
         assert_eq!(list_url(" https://a/v1/ "), "https://a/v1/models");
+    }
+    #[test]
+    fn anthropic_list_gives_each_models_efforts() {
+        let body = r#"{"data":[
+            {"type":"model","id":"claude-opus-5-5","display_name":"Claude Opus 5.5","capabilities":{"image_input":{"supported":true},
+             "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"xhigh":{"supported":true},"max":{"supported":true}}}},
+            {"type":"model","id":"claude-opus-4-6","capabilities":{"effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"xhigh":{"supported":false},"max":{"supported":true}}}},
+            {"type":"model","id":"claude-haiku-4-5","capabilities":{"effort":{"supported":false,"low":{"supported":false}}}}
+        ],"has_more":false}"#;
+        let l = parse(body, ApiFormat::Anthropic, "https://api.anthropic.com/v1");
+        assert_eq!(l[0].efforts.clone().unwrap(), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(l[1].efforts.clone().unwrap(), ["low", "medium", "high", "max"]);
+        assert_eq!(l[2].efforts.clone().unwrap(), Vec::<String>::new());
     }
     #[test]
     fn makers_from_ids() {

@@ -16,6 +16,8 @@ pub(super) fn api_load(st: &mut St) {
 }
 
 pub(super) fn api_save(h: HWND, st: &mut St) {
+    // A field still being typed in counts: pasting a key and choosing Save without Enter keeps the key.
+    keep_api_edit(st);
     let a = app();
     let saved = api_profiles();
     let id = match saved.get(st.api_sel) {
@@ -173,6 +175,28 @@ pub(super) fn step_pick(h: HWND, st: &mut St, p: Pick, dir: i32) {
             rebuild(st);
         }
     }
+}
+
+/// Puts an open API account field (name, address, model, key) into the form, as Enter would.
+/// Any other open field is left alone.
+pub(super) fn keep_api_edit(st: &mut St) {
+    let i = match st.edit.as_ref().map(|e| e.0) {
+        Some(Field::ApiName) => 0,
+        Some(Field::ApiUrl) => 1,
+        Some(Field::ApiModel) => 2,
+        Some(Field::ApiKey) => 3,
+        _ => return,
+    };
+    if let Some((_, text)) = st.edit.take() { st.api[i] = text; }
+}
+
+/// Leaving a field (a click elsewhere, Tab, the arrow keys, going back) keeps what was typed, as Enter would.
+/// Only Esc throws typing away. An empty field that isn't part of an account form is simply closed.
+pub(super) fn leave_edit(h: HWND, st: &mut St) {
+    let Some((f, text)) = st.edit.as_ref() else { return };
+    if matches!(f, Field::ApiName | Field::ApiUrl | Field::ApiModel | Field::ApiKey) { return keep_api_edit(st); }
+    if text.trim().is_empty() { st.edit = None; return; }
+    commit_edit(h, st);
 }
 
 pub(super) fn commit_edit(h: HWND, st: &mut St) {
@@ -497,4 +521,26 @@ pub(super) fn toggle_model(st: &mut St, i: usize) {
     if let Some(k) = hide.iter().position(|x| *x == m.id) { hide.remove(k); } else { hide.push(m.id); }
     crate::core::models::set_hidden(&app().data, &p.id, &hide);
     rebuild(st);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn blank(edit: Option<(Field, String)>) -> St {
+        St { page: Page::Api, rows: vec![], cursor: 0, seen_cursor: 0, scroll: 0, query: String::new(), sel_all: false, edit, capture: None, status: String::new(), rects: vec![], content_h: 0, view_h: 0, api_sel: 0, api: Default::default(), signed_in: false, login_note: String::new(), mem: vec![], clear_armed: false, engine_armed: false, wipe_armed: None, pass: String::new(), plan: vec![], tidying: false, local_sel: 0, fonts: None }
+    }
+    #[test]
+    fn save_keeps_a_key_still_being_typed() {
+        let mut st = blank(Some((Field::ApiKey, "sk-ant-pasted".into())));
+        keep_api_edit(&mut st);
+        assert_eq!(st.api[3], "sk-ant-pasted");
+        assert!(st.edit.is_none());
+        let mut st = blank(Some((Field::ApiModel, "claude-x".into())));
+        keep_api_edit(&mut st);
+        assert_eq!(st.api[2], "claude-x");
+        // Fields that aren't part of the account stay open and untouched.
+        let mut st = blank(Some((Field::SearchKey, "brave".into())));
+        keep_api_edit(&mut st);
+        assert!(st.edit.is_some() && st.api.iter().all(|s| s.is_empty()));
+    }
 }

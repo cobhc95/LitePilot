@@ -17,6 +17,7 @@ pub mod need;
 pub mod office;
 pub mod protocol;
 pub mod resident;
+pub mod spend;
 pub mod tidy;
 pub mod tools;
 pub mod update;

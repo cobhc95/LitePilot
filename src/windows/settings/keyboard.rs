@@ -74,9 +74,15 @@ pub(super) fn key_down(h: HWND, vk: u16) {
             }
             return;
         }
+        // Moving on (Tab, the arrow keys, Alt+Left) keeps what was typed, then moves as usual.
+        if st.edit.is_some() && (matches!(vk, VK_TAB | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) || (alt && vk == VK_LEFT)) {
+            leave_edit(h, st);
+        }
         if st.edit.is_some() {
             match vk {
                 VK_RETURN => commit_edit(h, st),
+                // Ctrl+S saves the account, field being typed in included.
+                0x53 if ctrl && st.page == Page::Api => return api_save(h, st),
                 VK_ESCAPE => { st.edit = None; st.status.clear(); }
                 VK_BACK => { if let Some((_, t)) = st.edit.as_mut() { t.pop(); } }
                 0x56 if ctrl => { let p = clipboard_text(); if let Some((_, t)) = st.edit.as_mut() { t.push_str(&p); } }

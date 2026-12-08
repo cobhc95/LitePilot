@@ -1143,6 +1143,8 @@ pub(super) fn send_text(text: String) {
             let ctx: Vec<&str> = req_msgs.iter().rev().skip(1).take(4).map(|m| m.text.as_str()).collect();
             let about = if mode == "off" { String::new() } else { memory::for_message(&memory_store::load(&mem_dir), &last_user, &ctx) };
             let save = if mode == "off" { None } else { Some((last_user.as_str(), about.as_str(), req_msgs.as_slice())) };
+            // An online account's calls (tool rounds and the memory follow-up too) count toward its spend this month.
+            let _bill = (!crate::core::local::is_builtin(&p.base_url)).then(|| crate::core::spend::bill_to(&data, &p.id));
             api_reply(f, &base, &p.model, &key, &msgs, &att, &system, &effort, pick, search, &cancel, save, &sink);
         }
     });
@@ -2110,6 +2112,39 @@ fn lift_settings(a: &App) {
 mod api_tools_live {
     use super::*;
     use std::cell::RefCell;
+
+    /// One tiny real reply through the Anthropic API account the way the app sends it, billed like a chat message:
+    /// the usage the stream reports must land in the month's spend file, priced.
+    #[test]
+    #[ignore = "uses the real Anthropic API account (a fraction of a cent)"]
+    fn anthropic_spend_is_counted() {
+        let data = PathBuf::from(std::env::var("APPDATA").unwrap()).join("LitePilot");
+        let cfg = Config::load(&data.join("config.json"));
+        let p = cfg.profiles.iter().find(|p| p.kind == "anthropic").expect("an Anthropic API account").clone();
+        let key = secrets::get(&p.id);
+        assert!(!key.is_empty(), "no key saved for the account");
+        let model = std::env::var("LP_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into());
+        let (f, base) = crate::core::models::route(&data, &p.id, &model, ApiFormat::Anthropic, &p.base_url);
+        let dir = std::env::temp_dir().join(format!("lp-spend-live-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let text = RefCell::new(String::new());
+        {
+            let _bill = crate::core::spend::bill_to(&dir, &p.id);
+            let pick = crate::core::tools::pick(&["Reply with one word: hi"], false);
+            api_turn(f, &base, &model, &key, &[Msg::new("user", "Reply with one word: hi")], &data.join("attachments"), "", "low", pick, false, &Cancel::default(), &|e| match e {
+                Event::Text(t) => text.borrow_mut().push_str(&t),
+                Event::Error(m) => panic!("API error: {m}"),
+                _ => {}
+            });
+        }
+        let month = http::month();
+        let m = crate::core::spend::get(&dir, &p.id, &month);
+        let file = std::fs::read_to_string(dir.join(format!("spend-{}.json", p.id))).unwrap();
+        println!("reply: {:?}\nspend file: {file}\nmenu line: This month: {}", text.borrow(), m.label());
+        assert!(m.tokens > 0 && m.unpriced == 0 && m.usd > 0.0 && m.usd < 0.01, "{m:?}");
+        assert!(!file.contains(&key) && !file.contains("hi\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A short chat through the user's DeepSeek account the way the app sends it (fixed instructions, extras at the end,
     /// tools only as needed): the tools used, the answer, and the tokens each message is counted as.

@@ -215,6 +215,58 @@ pub fn parse_sse(f: ApiFormat, data: &str) -> Option<Event> {
     }
 }
 
+/// The tokens one model call was billed for, split the way providers price them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CallUse {
+    /// Input read fresh (not from the cache).
+    pub input: u64,
+    pub output: u64,
+    /// Input served from the provider's cache.
+    pub cache_read: u64,
+    /// Input written to the cache (Anthropic charges extra for it).
+    pub cache_write: u64,
+}
+impl CallUse {
+    pub fn total(&self) -> u64 { self.input + self.output + self.cache_read + self.cache_write }
+    /// Folds in a later report from the same call. Each report gives running totals (Anthropic's `message_start`,
+    /// then `message_delta`), so the larger figure of each kind is the call's.
+    pub fn merge(&mut self, o: CallUse) {
+        self.input = self.input.max(o.input);
+        self.output = self.output.max(o.output);
+        self.cache_read = self.cache_read.max(o.cache_read);
+        self.cache_write = self.cache_write.max(o.cache_write);
+    }
+}
+
+/// The usage in one `data:` SSE line, when it carries any: Anthropic's `message_start` / `message_delta`,
+/// the final chat-completions chunk (sent because the request asks `stream_options.include_usage`), and
+/// the Responses API's `response.completed`.
+pub fn parse_usage(f: ApiFormat, data: &str) -> Option<CallUse> {
+    if !data.contains("usage") { return None; }
+    let v: Value = serde_json::from_str(data.trim()).ok()?;
+    let n = |x: &Value| x.as_u64().unwrap_or(0);
+    match f {
+        ApiFormat::Anthropic => {
+            let u = match v["type"].as_str()? { "message_start" => &v["message"]["usage"], "message_delta" => &v["usage"], _ => return None };
+            u.is_object().then(|| CallUse { input: n(&u["input_tokens"]), output: n(&u["output_tokens"]), cache_read: n(&u["cache_read_input_tokens"]), cache_write: n(&u["cache_creation_input_tokens"]) })
+        }
+        ApiFormat::OpenAi => {
+            let u = &v["usage"];
+            let prompt = u["prompt_tokens"].as_u64()?;
+            // DeepSeek names the cached part prompt_cache_hit_tokens; OpenAI, prompt_tokens_details.cached_tokens.
+            let cached = u["prompt_tokens_details"]["cached_tokens"].as_u64().or(u["prompt_cache_hit_tokens"].as_u64()).unwrap_or(0).min(prompt);
+            Some(CallUse { input: prompt - cached, output: n(&u["completion_tokens"]), cache_read: cached, cache_write: 0 })
+        }
+        ApiFormat::Responses => {
+            if v["type"] != "response.completed" { return None; }
+            let u = &v["response"]["usage"];
+            let input = u["input_tokens"].as_u64()?;
+            let cached = n(&u["input_tokens_details"]["cached_tokens"]).min(input);
+            Some(CallUse { input: input - cached, output: n(&u["output_tokens"]), cache_read: cached, cache_write: 0 })
+        }
+    }
+}
+
 fn api_error(v: &Value) -> Option<String> {
     let e = v.get("error").filter(|e| !e.is_null())?;
     Some(e["message"].as_str().or(e.as_str()).unwrap_or("Unknown API error").to_string())
@@ -438,6 +490,28 @@ mod tests {
         assert_eq!(parse_sse(ApiFormat::OpenAi, r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}"#), Some(Event::Tokens(12)));
         assert_eq!(parse_sse_all(ApiFormat::OpenAi, r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}"#), vec![Event::Tokens(12), Event::Context(12)]);
         assert_eq!(parse_sse(ApiFormat::Anthropic, r#"{"type":"message_delta","usage":{"output_tokens":7}}"#), Some(Event::Tokens(7)));
+    }
+    #[test]
+    fn usage_for_pricing_in_every_format() {
+        let a = ApiFormat::Anthropic;
+        let start = r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":12,"cache_creation_input_tokens":300,"cache_read_input_tokens":4000,"output_tokens":1}}}"#;
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":57}}"#;
+        let mut u = parse_usage(a, start).unwrap();
+        assert_eq!(u, CallUse { input: 12, output: 1, cache_read: 4000, cache_write: 300 });
+        u.merge(parse_usage(a, delta).unwrap());
+        assert_eq!(u, CallUse { input: 12, output: 57, cache_read: 4000, cache_write: 300 });
+        assert_eq!(parse_usage(a, r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"usage"}}"#), None);
+        // Chat completions: OpenAI's cached_tokens and DeepSeek's prompt_cache_hit_tokens.
+        let o = ApiFormat::OpenAi;
+        assert_eq!(parse_usage(o, r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":64}}}"#),
+            Some(CallUse { input: 36, output: 20, cache_read: 64, cache_write: 0 }));
+        assert_eq!(parse_usage(o, r#"{"choices":[],"usage":{"prompt_tokens":1400,"completion_tokens":100,"total_tokens":1500,"prompt_cache_hit_tokens":1200,"prompt_cache_miss_tokens":200}}"#),
+            Some(CallUse { input: 200, output: 100, cache_read: 1200, cache_write: 0 }));
+        assert_eq!(parse_usage(o, r#"{"choices":[{"delta":{"content":"hi"}}],"usage":null}"#), None);
+        let r = ApiFormat::Responses;
+        assert_eq!(parse_usage(r, r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":4},"output_tokens":5}}}"#),
+            Some(CallUse { input: 6, output: 5, cache_read: 4, cache_write: 0 }));
+        assert_eq!(parse_usage(r, r#"{"type":"response.output_text.delta","delta":"usage"}"#), None);
     }
     #[test]
     fn linebuf_handles_split_chunks_and_utf8() {

@@ -48,6 +48,7 @@ pub fn oneshot_with(c: &Ctx, system: &str, user: &str) -> Result<String, String>
         let f = if p.kind == "anthropic" { ApiFormat::Anthropic } else { ApiFormat::OpenAi };
         let (f, base) = crate::core::models::route(&c.data, &p.id, &c.model, f, &p.base_url);
         let r = build_request(f, &base, &c.model, &c.key, &[Msg::new("user", user)], &c.data, system);
+        let _bill = (!crate::core::local::is_builtin(&p.base_url)).then(|| crate::core::spend::bill_to(&c.data, &p.id));
         let (text, err) = (std::cell::RefCell::new(String::new()), std::cell::RefCell::new(String::new()));
         http::stream(&r, f, &http::HttpCancel::default(), &|e| match e { Event::Text(t) => text.borrow_mut().push_str(&t), Event::Error(m) => *err.borrow_mut() = m, _ => {} });
         let (t, e) = (text.into_inner(), err.into_inner());

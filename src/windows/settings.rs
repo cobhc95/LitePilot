@@ -283,15 +283,19 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             with(|st| {
                 // A click in the search box puts typing back there (it stays out of an open field or key capture).
                 if has_search(st.page) && in_search(h, x, y) {
-                    close_picker(true); st.edit = None; st.capture = None; st.sel_all = false;
+                    close_picker(true); leave_edit(h, st); st.capture = None; st.sel_all = false;
                     // Clicking in gives the box the typing back, with the caret showing right away.
                     SEARCH_BLUR.set(false); CARET_ON.set(true);
                     SetTimer(h, 77, 530, None);
                     return;
                 }
                 SEARCH_BLUR.set(true);
+                // A click anywhere else keeps what was typed in an open field (Esc is the way to cancel).
+                if st.edit.is_some() {
+                    leave_edit(h, st);
+                }
                 if y < s(46) && st.page != Page::Home { back = true; return; }
-                if let Some(i) = row_at(st, x, y) {
+                if let Some(i) = row_at(st, x, y).filter(|&i| i < st.rows.len()) {
                     if let Some((ci, ..)) = PICK.get() {
                         if matches!(st.rows[i].kind, Kind::Field(Field::Custom(c)) if c == ci) {
                             let rr = st.rects[i];
@@ -306,7 +310,6 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         }
                         close_picker(true); // clicking elsewhere closes it without applying
                     }
-                    st.edit = None;
                     st.capture = None;
                     st.cursor = i;
                     match st.rows[i].kind {

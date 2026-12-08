@@ -56,6 +56,21 @@ fn usage_kind() -> Option<&'static str> {
     }
 }
 
+/// The API account whose spend this month the menu shows: the account in use, if it's an online API key
+/// (local models cost nothing). The figure is LitePilot's own estimate (core::spend).
+fn spend_account() -> Option<String> {
+    let p = app().cfg.active_profile();
+    (!p.is_login() && !crate::core::local::is_builtin(&p.base_url)).then(|| p.id.clone())
+}
+
+/// What the usage block was drawn from: the plan reading's time, or how many API calls have been counted.
+fn usage_mark() -> i64 {
+    match usage_kind() {
+        Some(kind) => crate::core::usage::get(kind).map_or(0, |u| u.at),
+        None => crate::core::spend::changes() as i64,
+    }
+}
+
 /// Codex and Gemini can be asked any time; ask when the reading is missing or over a minute old.
 /// Meta has no usage endpoint LitePilot polls; its reading arrives with replies (`usage/changed`).
 fn want_usage() {
@@ -354,6 +369,12 @@ impl Menu {
                         y += s(9);
                         self.usage = RECT { left: pad, top: y, right: w - pad, bottom: y + h };
                         y += h;
+                    } else if spend_account().is_some() && self.query.trim().is_empty() {
+                        // An API account: one line with what it has spent this month.
+                        self.usage_seen = usage_mark();
+                        y += s(9);
+                        self.usage = RECT { left: pad, top: y, right: w - pad, bottom: y + row };
+                        y += row;
                     }
                     y += s(9); self.rects.push((it, RECT { left: pad, top: y, right: w - pad, bottom: y + row })); y += row; }
                 _ => { self.rects.push((it, RECT { left: pad, top: y, right: w - pad, bottom: y + row })); y += row; }
@@ -775,6 +796,15 @@ unsafe fn paint(h: HWND, dc: HDC, m: &Menu) {
             SelectObject(dc, o);
         };
         let kind = usage_kind().unwrap_or("");
+        if let (None, Some(id)) = (usage_kind(), spend_account()) {
+            // An API account: this month's estimated spend, worked out from the usage of LitePilot's own requests.
+            glyph("\u{E8C7}", ur.top, ur.bottom);
+            text(dc, "This month", RECT { left: lx + s(32), top: ur.top, right: lx + s(120), bottom: ur.bottom }, a.theme.text, DT_LEFT);
+            let spent = crate::core::spend::get(&a.data, &id, &super::http::month());
+            let o = SelectObject(dc, a.small_font() as _);
+            text(dc, &spent.label(), RECT { left: lx + s(120), top: ur.top, right: rx, bottom: ur.bottom }, a.theme.muted, DT_RIGHT | DT_END_ELLIPSIS);
+            SelectObject(dc, o);
+        } else {
         match crate::core::usage::get(kind) {
             None => {
                 glyph("\u{E9D2}", ur.top, ur.bottom);
@@ -810,6 +840,7 @@ unsafe fn paint(h: HWND, dc: HDC, m: &Menu) {
                     SelectObject(dc, o);
                 }
             }
+        }
         }
     }
     if m.model_count() == 0 {
@@ -914,13 +945,11 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_TIMER => {
             // A new usage reading redraws the menu; a Muse catalog that arrives late does too.
             let changed = MENU.with_borrow(|m| m.as_ref().is_some_and(|m| {
-                let at = usage_kind().and_then(crate::core::usage::get).map_or(0, |u| u.at);
-                at != m.usage_seen || super::cli::muse_models().len() != m.muse_seen
+                usage_mark() != m.usage_seen || super::cli::muse_models().len() != m.muse_seen
             }));
             if changed {
                 MENU.with_borrow_mut(|m| if let Some(m) = m.as_mut() {
-                    let at = usage_kind().and_then(crate::core::usage::get).map_or(0, |u| u.at);
-                    m.usage_seen = at;
+                    m.usage_seen = usage_mark();
                     m.muse_seen = super::cli::muse_models().len();
                     m.models = load_models();
                     m.refresh(false);

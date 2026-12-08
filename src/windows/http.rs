@@ -146,6 +146,19 @@ pub fn get_text(url: &str, headers: &[(String, String)]) -> Result<String, Strin
     }
 }
 
+/// Adds one call's usage to its account's total for this calendar month (local time).
+fn record_spend(dir: &std::path::Path, account: &str, body: &str, used: &CallUse) {
+    let model = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v["model"].as_str().map(String::from)).unwrap_or_default();
+    crate::core::spend::record(dir, account, &month(), &model, used, crate::core::usage::now());
+}
+
+/// This calendar month in local time: "2026-12".
+pub fn month() -> String {
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t); }
+    format!("{:04}-{:02}", t.wYear, t.wMonth)
+}
+
 pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn Fn(Event)) {
     let Some(u) = parse_url(&req.url) else {
         return sink(Event::Error(format!("Invalid base URL: {}", req.url)));
@@ -180,6 +193,9 @@ pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn F
             let mut lines = LineBuf::default();
             let mut errbody = Vec::new();
             let mut finished = false;
+            // What this call was billed for, counted against the thread's account (core::spend) when it has one.
+            let billed = crate::core::spend::billed();
+            let mut used = CallUse::default();
             loop {
                 // Read only what has arrived, so each piece of a slow stream shows at once
                 // instead of waiting for a full buffer.
@@ -194,6 +210,7 @@ pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn F
                 lines.feed(&buf[..n as usize], |l| {
                     if finished { return; }
                     if let Some(d) = l.strip_prefix("data:") {
+                        if billed.is_some() { if let Some(u) = parse_usage(f, d) { used.merge(u); } }
                         for e in parse_sse_all(f, d) {
                             if finished { break; }
                             finished = matches!(e, Event::Done | Event::Error(_));
@@ -203,6 +220,7 @@ pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn F
                 });
                 if finished { break; }
             }
+            if let Some((dir, account)) = billed.filter(|_| used.total() > 0) { record_spend(&dir, &account, &req.body, &used); }
             if status >= 300 {
                 sink(Event::Error(http_error(status, &String::from_utf8_lossy(&errbody))));
             } else if !finished && !cancel.0.load(Ordering::SeqCst).is_null() {
