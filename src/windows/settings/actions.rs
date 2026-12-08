@@ -101,6 +101,7 @@ pub(super) fn set_toggle(h: HWND, st: &mut St, t: Tog, on: bool) {
         Tog::Wrap => { a.cfg.wrap_tables = on; app::save_config(); app::rerender(); st.status = "Saved.".into(); }
         Tog::Arrows => { a.cfg.arrow_scroll = on; app::save_config(); st.status = "Saved.".into(); }
         Tog::Updates => { a.cfg.check_updates = on; app::save_config(); st.status = "Saved.".into(); }
+        Tog::GAuto => { let ok = super::super::gsync::set_options(on, super::super::gsync::options().1); st.status = if ok { "Saved.".into() } else { "Couldn't save the sync options.".into() }; rebuild(st); }
         Tog::Polish => { a.cfg.dictation_polish = on; app::save_config(); st.status = "Saved.".into(); }
         Tog::Mic => { a.cfg.dictation = on; app::save_config(); app::relayout(); st.status = "Saved.".into(); }
         Tog::OnTop => { app::run_action("on_top"); st.status = "Saved.".into(); }
@@ -148,6 +149,7 @@ pub(super) fn step_pick(h: HWND, st: &mut St, p: Pick, dir: i32) {
         }
         Pick::Provider => { st.api_sel = i; api_load(st); rebuild(st); }
         Pick::TrimAfter => { a.cfg.trim_idle_seconds = TRIM_STEPS[i]; app::save_config(); st.status = "Saved.".into(); }
+        Pick::GEvery => { let ok = super::super::gsync::set_options(true, super::super::gsync::EVERY_STEPS[i]); st.status = if ok { "Saved.".into() } else { "Couldn't save the sync options.".into() }; }
         Pick::CloseAfter => { a.cfg.close_idle_minutes = CLOSE_STEPS[i]; app::save_config(); st.status = "Saved.".into(); }
         Pick::MemLimit => { a.cfg.memory_limit = LIMIT_STEPS[i]; app::save_config(); st.status = "Saved.".into(); }
         Pick::TidyModel => {
@@ -287,6 +289,21 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
             secrets::delete(crate::core::tools::SEARCH_KEY);
             st.status = "Removed. Web searches read search pages again.".into();
             rebuild(st);
+        }
+        Run::GSignIn => { super::super::gsync::sign_in(); st.status.clear(); rebuild(st); }
+        Run::GCancel => { super::super::gsync::cancel_sign_in(); st.status = "Cancelled.".into(); }
+        Run::GSyncNow => { super::super::gsync::wake(); st.status = "Syncing\u{2026}".into(); }
+        Run::GSignOut | Run::GRemove => {
+            if r == Run::GRemove && !st.clear_armed { st.clear_armed = true; st.status = "Press Enter again to delete LitePilot's copy in Google Drive.".into(); return; }
+            st.clear_armed = false;
+            st.status = "Working\u{2026}".into();
+            let hv = h as usize;
+            std::thread::spawn(move || {
+                let m = if r == Run::GRemove {
+                    match super::super::gsync::remove_drive_copy() { Ok(_) => "Removed from Google Drive and signed out. Your memories stay on this PC.".to_string(), Err(e) => e }
+                } else { super::super::gsync::sign_out(); "Signed out. Your memories stay on this PC.".to_string() };
+                unsafe { PostMessageW(hv as HWND, WM_REBUILD, 0, Box::into_raw(Box::new(m)) as isize); }
+            });
         }
         Run::MemClear => {
             if !st.clear_armed { st.clear_armed = true; st.status = "Press Enter again to clear every memory.".into(); }
@@ -491,7 +508,7 @@ pub(super) fn go_back(h: HWND, st: &mut St) {
     if st.page == Page::Home { unsafe { PostMessageW(h, WM_CLOSE, 0, 0); } return; }
     // Back lands on the item that was opened, one level up.
     let from = st.page;
-    let parent = if from == Page::LocalModel { Page::Local } else if from == Page::Local { Page::Subs } else if from == Page::Models { Page::Api } else if from == Page::Api { Page::Subs } else if from == Page::Keys { Page::Startup } else if matches!(from, Page::ChatMem | Page::Backup) { Page::Data } else if matches!(from, Page::Login(_)) { Page::Subs } else if matches!(from, Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits) { Page::ChatMem } else { Page::Home };
+    let parent = if from == Page::LocalModel { Page::Local } else if from == Page::Local { Page::Subs } else if from == Page::Models { Page::Api } else if from == Page::Api { Page::Subs } else if from == Page::Keys { Page::Startup } else if matches!(from, Page::ChatMem | Page::Backup | Page::Sync | Page::Files) { Page::Data } else if matches!(from, Page::Login(_)) { Page::Subs } else if matches!(from, Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits) { Page::ChatMem } else { Page::Home };
     if parent == Page::ChatMem { st.mem = memory_store::load(&app::mem_dir()); }
     let sel = rows_for(parent, st, "").iter().filter(|r| r.kind.selectable()).position(|r| matches!(r.kind, Kind::Nav(p) if p == from)).unwrap_or(0);
     goto(st, parent, sel);

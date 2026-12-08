@@ -24,8 +24,10 @@ pub(super) fn page_title(p: Page) -> &'static str {
         Page::Tidy => "Tidy memories",
         Page::ImpExp => "Import and export",
         Page::Limits => "Limits and sharing",
+        Page::Sync => "Sync with Google",
         Page::Backup => "Back up and move to another PC",
         Page::Data => "Memory and data",
+        Page::Files => "Files on this PC",
     }
 }
 
@@ -50,6 +52,7 @@ pub(super) fn toggle_meta(t: Tog) -> (&'static str, &'static str, &'static str) 
         Tog::TidyOn => ("\u{E9F5}", "Tidy memories with AI", "Off by default. Uses the model you choose"),
         Tog::TidyAuto => ("\u{E895}", "Tidy again after each import", "Off by default. Applies only merges that pass the safety checks"),
         Tog::LocalShow => ("\u{E71D}", "Show in the model menu", "Off: hidden from the menu, the file stays"),
+        Tog::GAuto => ("\u{E895}", "Sync automatically", "After each change, and to get other PCs' changes. Off: only Sync now"),
     }
 }
 
@@ -65,6 +68,7 @@ pub(super) fn toggle_on(t: Tog) -> bool {
         Tog::Web => c.web_search,
         Tog::Wrap => c.wrap_tables,
         Tog::Updates => c.check_updates,
+        Tog::GAuto => super::super::gsync::options().0,
         Tog::Arrows => c.arrow_scroll,
         Tog::Mic => c.dictation,
         Tog::Polish => c.dictation_polish,
@@ -119,6 +123,7 @@ pub(super) fn pick_values(p: Pick, st: &St) -> (Vec<String>, usize) {
         }
         Pick::Provider => { let n = provider_names(); let i = st.api_sel.min(n.len().saturating_sub(1)); (n, i) }
         Pick::TrimAfter => (TRIM_STEPS.iter().map(|v| fmt_secs(*v)).collect(), nearest(&TRIM_STEPS, c.trim_idle_seconds)),
+        Pick::GEvery => { let s = super::super::gsync::EVERY_STEPS; (s.iter().map(|m| if *m >= 60 { format!("{} hour", m / 60) } else { format!("{m} min") }).collect(), nearest(&s, super::super::gsync::options().1)) }
         Pick::CloseAfter => (CLOSE_STEPS.iter().map(|v| format!("{v} min")).collect(), nearest(&CLOSE_STEPS, c.close_idle_minutes)),
         Pick::MemLimit => (LIMIT_STEPS.iter().map(|v| v.to_string()).collect(), nearest(&LIMIT_STEPS, c.memory_limit)),
         Pick::TidyModel => {
@@ -178,6 +183,7 @@ pub(super) fn pick_meta(p: Pick) -> (&'static str, &'static str, &'static str) {
         Pick::Spacing => ("\u{E8E4}", "Spacing", ""),
         Pick::Provider => ("\u{E968}", "Provider", ""),
         Pick::TrimAfter => ("\u{E916}", "Compress after", "How long after a reply"),
+        Pick::GEvery => ("\u{E916}", "Check for changes every", "How often to get what your other PCs added"),
         Pick::CloseAfter => ("\u{E916}", "Close after", "How long with no messages"),
         Pick::MemLimit => ("\u{E9D9}", "Memory limit", "Most facts that can be kept"),
         Pick::TidyModel => ("\u{E950}", "Model for tidying", "\u{2190} \u{2192} to choose"),
@@ -234,7 +240,7 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             row(g("\u{E77B}"), "Models and accounts", "Local models on this PC, ChatGPT, Claude, Gemini, Meta, or an API key", Kind::Nav(Page::Subs)),
             row(g("\u{E790}"), "Look and feel", "Colors, font, text size", Kind::Nav(Page::Appearance)),
             row(g("\u{E7E8}"), "Keys and startup", "Open shortcut, Copilot key, start with Windows, every other key", Kind::Nav(Page::Startup)),
-            row(g("\u{E8B7}"), "Memory and data", "What it remembers, where files live, back up, delete", Kind::Nav(Page::Data)),
+            row(g("\u{E8B7}"), "Memory and data", "What it remembers, Google sync, back up, files", Kind::Nav(Page::Data)),
             row(g("\u{E9D9}"), "Speed and memory use", "Free up RAM, close the chat engine when idle", Kind::Nav(Page::Memory)),
             match crate::windows::updater::pending() {
                 Some(v) => row(g("\u{E895}"), &format!("Update {v} available"), &format!("You have LitePilot {}. Open the download page", crate::core::VERSION), Kind::Run(Run::UpdateCheck)),
@@ -432,6 +438,7 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             v.push(row(g("\u{E8F1}"), "Import and export", "Clipboard, AI prompt, Downloads", Kind::Nav(Page::ImpExp)));
             v.push(row(g("\u{E9F5}"), "Tidy with AI", if c.tidy_on { "On. Merge repeats after you review them" } else { "Off" }, Kind::Nav(Page::Tidy)));
             v.push(row(g("\u{E9E9}"), "Limits and sharing", &format!("Up to {} facts, {}", c.memory_limit, if c.share_memory { "shared by every account" } else { "a list per account" }), Kind::Nav(Page::Limits)));
+
             v.push(hint("In the chat you can also type: remember that ..., forget about ..., remove ... from memories, delete all memories, manage memories, or tidy memories. A change can be undone from the chat."));
             v
         }
@@ -448,6 +455,31 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
                 row(g(m.0), m.1, m.2, Kind::Pick(Pick::MemLimit)),
                 row(g(sm.0), sm.1, sm.2, Kind::Toggle(Tog::Share)),
             ]
+        }
+        Page::Sync => {
+            let i = super::super::gsync::info();
+            let mut v = vec![];
+            if !i.available {
+                v.push(row(g("\u{E753}"), "Not available in this version yet", "Google sync is coming in an update", Kind::Info));
+                return v;
+            }
+            if i.signed_in {
+                v.push(row(g("\u{E77B}"), &format!("Signed in as {}", if i.email.is_empty() { "your Google account" } else { &i.email }), &sync_state(&i), Kind::Info));
+                v.push(row(g("\u{E895}"), if i.busy { "Syncing\u{2026}" } else { "Sync now" }, "Sends new memories and gets the ones from your other PCs", Kind::Run(Run::GSyncNow)));
+                let t = toggle_meta(Tog::GAuto);
+                v.push(row(g(t.0), t.1, t.2, Kind::Toggle(Tog::GAuto)));
+                if super::super::gsync::options().0 { let m = pick_meta(Pick::GEvery); v.push(row(g(m.0), m.1, m.2, Kind::Pick(Pick::GEvery))); }
+                v.push(row(g("\u{E8D8}"), "Sign out", "Stops syncing. Memories stay on this PC and in Google Drive", Kind::Run(Run::GSignOut)));
+                v.push(row(g("\u{E74D}"), "Remove memories from Google Drive", "Deletes LitePilot's copy there, then signs out", Kind::Run(Run::GRemove)));
+                v.push(hint("Your memories are in a hidden LitePilot folder in your own Google Drive; LitePilot can't see your other files. Offline, memories are kept on this PC and sent once you're back online. A memory deleted on one PC is deleted on the others."));
+            } else if i.waiting {
+                v.push(row(g("\u{E753}"), "Waiting for the browser\u{2026}", "Choose your account and allow access, then come back", Kind::Info));
+                v.push(row(g("\u{E711}"), "Cancel", "", Kind::Run(Run::GCancel)));
+            } else {
+                v.push(row(g("\u{E753}"), "Sign in with Google", if i.error.is_empty() { "Opens your browser. Off until you sign in" } else { &i.error }, Kind::Run(Run::GSignIn)));
+                v.push(hint("Your memories are kept in a hidden LitePilot folder in your own Google Drive, so every PC where you sign in shares them. LitePilot can't see any of your other Drive files. Sign in with the same account on each PC."));
+            }
+            v
         }
         Page::Tidy => {
             let mut v = vec![];
@@ -487,17 +519,24 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
         }
         Page::Data => {
             let d = &app().data;
+            let (chats, attach) = (dir_stats(&d.join("chats")), dir_stats(&d.join("attachments")));
+            vec![
+                row(g("\u{E8F2}"), "Chat memory", &if st.mem.is_empty() { "Nothing remembered yet. Add, import, tidy".to_string() } else { format!("{} remembered. Add, search, import, tidy", st.mem.len()) }, Kind::Nav(Page::ChatMem)),
+                row(g("\u{E753}"), "Sync with Google", &sync_line(), Kind::Nav(Page::Sync)),
+                row(g("\u{E8F1}"), "Back up and move to another PC", "One encrypted file with your memories and settings", Kind::Nav(Page::Backup)),
+                row(g("\u{E8B7}"), "Files on this PC", &format!("{} chats, {} attachments, {}. Open the folder or delete", chats.1, attach.1, fmt_bytes(chats.0 + attach.0)), Kind::Nav(Page::Files)),
+            ]
+        }
+        Page::Files => {
+            let d = &app().data;
             let stat = |sub: &str| { let (b, n) = dir_stats(&d.join(sub)); (fmt_bytes(b), n) };
             let (chats, attach) = (stat("chats"), stat("attachments"));
             let notes = stat("engine-memory");
             let facts = if st.mem.is_empty() { "None".to_string() } else { format!("{} facts", st.mem.len()) };
             let armed = |i: u8, idle: &str| if st.wipe_armed == Some(i) { "Press Enter again to delete".to_string() } else { idle.to_string() };
             vec![
-                row(g("\u{E8F2}"), "Chat memory", "What LitePilot remembers about you", Kind::Nav(Page::ChatMem)),
-                row(g("\u{E8F1}"), "Back up and move to another PC", "Export or import your memories and settings", Kind::Nav(Page::Backup)),
-                row(g("\u{E8B7}"), "Data folder", &d.to_string_lossy(), Kind::Info),
-                row(g("\u{E838}"), "Open folder", "", Kind::Run(Run::DataOpen)),
-                row(g("\u{E8C8}"), "Copy path", "", Kind::Run(Run::DataCopy)),
+                row(g("\u{E838}"), "Open the data folder", &d.to_string_lossy(), Kind::Run(Run::DataOpen)),
+                row(g("\u{E8C8}"), "Copy its path", "", Kind::Run(Run::DataCopy)),
                 row(g("\u{E74D}"), &armed(0, "Delete chats"), &format!("{} chats, {}", chats.1, chats.0), Kind::Run(Run::DataWipe(0))),
                 row(g("\u{E74D}"), &armed(1, "Delete attachments"), &format!("{} files, {}", attach.1, attach.0), Kind::Run(Run::DataWipe(1))),
                 row(g("\u{E74D}"), &armed(2, "Delete memories"), &facts, Kind::Run(Run::DataWipe(2))),
@@ -517,10 +556,31 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
     }
 }
 
+/// The Sync row's line on the Memory and data page.
+fn sync_line() -> String {
+    let i = super::super::gsync::info();
+    if !i.signed_in { return "Off. Keep memories in your Google Drive, on every PC".into(); }
+    format!("On, {}", if i.email.is_empty() { sync_state(&i) } else { i.email.clone() })
+}
+
+/// "Synced 3 min ago", "Syncing…", or the last problem.
+fn sync_state(i: &super::super::gsync::Info) -> String {
+    if i.busy { return "Syncing\u{2026}".into(); }
+    if !i.error.is_empty() { return i.error.clone(); }
+    if i.last == 0 { return "Not synced yet".into(); }
+    let ago = (crate::core::usage::now() - i.last).max(0);
+    match ago {
+        0..=59 => "Synced just now".into(),
+        60..=3599 => format!("Synced {} min ago", ago / 60),
+        3600..=86399 => format!("Synced {} h ago", ago / 3600),
+        _ => format!("Synced {} days ago", ago / 86400),
+    }
+}
+
 /// Every setting with a name, for the home search: (page, position among that page's selectable rows, title, where).
 pub(super) fn index(st: &St) -> Vec<(Page, usize, String, String)> {
     let mut out = vec![];
-    for p in [Page::Local, Page::Login("codex"), Page::Login("claude"), Page::Login("gemini"), Page::Login("meta"), Page::Api, Page::Startup, Page::Appearance, Page::Keys, Page::Memory, Page::ChatMem, Page::Data, Page::Backup] {
+    for p in [Page::Local, Page::Login("codex"), Page::Login("claude"), Page::Login("gemini"), Page::Login("meta"), Page::Api, Page::Startup, Page::Appearance, Page::Keys, Page::Memory, Page::ChatMem, Page::Sync, Page::Data, Page::Files, Page::Backup] {
         let rows = rows_for(p, st, "");
         for (i, r) in rows.iter().filter(|r| r.kind.selectable()).enumerate() {
             out.push((p, i, r.title.clone(), page_title(p).to_string()));
@@ -577,7 +637,7 @@ pub(super) fn goto(st: &mut St, page: Page, sel_idx: usize) {
     st.wipe_armed = None;
     st.engine_armed = false;
     st.plan.clear();
-    st.mem = if matches!(page, Page::ChatMem | Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits) { memory_store::load(&app::mem_dir()) } else { Vec::new() };
+    st.mem = if matches!(page, Page::ChatMem | Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits | Page::Data | Page::Files) { memory_store::load(&app::mem_dir()) } else { Vec::new() };
     st.rows = build_rows(st);
     st.cursor = st.rows.iter().enumerate().filter(|(_, r)| r.kind.selectable()).nth(sel_idx).map_or(first_selectable(&st.rows), |(i, _)| i);
 }

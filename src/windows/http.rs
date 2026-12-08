@@ -146,6 +146,40 @@ pub fn get_text(url: &str, headers: &[(String, String)]) -> Result<String, Strin
     }
 }
 
+/// Any method with headers and a body, for small JSON APIs (Google Drive and sign-in). The status and the
+/// reply text, or Err when the server couldn't be reached.
+pub fn request(method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<(u32, String), String> {
+    let u = parse_url(url).ok_or_else(|| format!("Invalid URL: {url}"))?;
+    unsafe {
+        let Some(s) = session() else { return Err("Network setup failed.".into()) };
+        let c = WinHttpConnect(s, w(&u.host).as_ptr(), u.port, 0);
+        let r = if c.is_null() { std::ptr::null_mut() } else {
+            WinHttpOpenRequest(c, w(method).as_ptr(), w(&u.path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if u.secure { WINHTTP_FLAG_SECURE } else { 0 })
+        };
+        if !r.is_null() { WinHttpSetTimeouts(r, 0, 10_000, 20_000, 30_000); }
+        let hs: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        let hw = w(&hs);
+        let mut out = Vec::new();
+        let mut status = 0u32;
+        let ok = !r.is_null()
+            && WinHttpSendRequest(r, hw.as_ptr(), (hw.len() - 1) as u32, body.as_ptr() as _, body.len() as u32, body.len() as u32, 0) != 0
+            && WinHttpReceiveResponse(r, std::ptr::null_mut()) != 0;
+        if ok {
+            let mut sz = 4u32;
+            WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut status as *mut _ as _, &mut sz, std::ptr::null_mut());
+            let mut buf = vec![0u8; 16384];
+            while out.len() < 8_000_000 {
+                let mut n = 0u32;
+                if WinHttpReadData(r, buf.as_mut_ptr() as _, buf.len() as u32, &mut n) == 0 || n == 0 { break; }
+                out.extend_from_slice(&buf[..n as usize]);
+            }
+        }
+        for h in [r, c] { if !h.is_null() { WinHttpCloseHandle(h); } }
+        if !ok { return Err("No connection.".into()); }
+        Ok((status, String::from_utf8_lossy(&out).into_owned()))
+    }
+}
+
 /// Adds one call's usage to its account's total for this calendar month (local time).
 fn record_spend(dir: &std::path::Path, account: &str, body: &str, used: &CallUse) {
     let model = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v["model"].as_str().map(String::from)).unwrap_or_default();

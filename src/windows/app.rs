@@ -2077,6 +2077,8 @@ pub fn run(show_now: bool) {
         apply_hotkeys();
         // Which accounts are signed in, so the account lists are right from the first menu.
         super::signin::refresh(&[hwnd as isize], true);
+        // Google Drive sync of the memories, if the user turned it on.
+        super::gsync::start(a.data.clone());
         // First run greets with the sign-in choices; a taken shortcut needs attention too.
         let first_run = !a.data.join("config.json").exists();
         if first_run { save_config(); }

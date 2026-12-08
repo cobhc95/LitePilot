@@ -6,6 +6,7 @@ mod cli;
 mod code;
 mod diag;
 mod fix;
+mod gsync;
 mod actions_view;
 mod attach_win;
 mod backup_crypt;

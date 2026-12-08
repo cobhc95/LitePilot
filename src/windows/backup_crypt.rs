@@ -12,7 +12,7 @@ const TAG: usize = 16;
 
 fn ok(status: i32) -> Option<()> { (status >= 0).then_some(()) }
 
-fn random(n: usize) -> Option<Vec<u8>> {
+pub(super) fn random(n: usize) -> Option<Vec<u8>> {
     let mut v = vec![0u8; n];
     ok(unsafe { BCryptGenRandom(std::ptr::null_mut(), v.as_mut_ptr(), n as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) })?;
     Some(v)

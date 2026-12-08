@@ -5,6 +5,17 @@ fn main() {
     println!("cargo:rerun-if-changed=litepilot.manifest");
     println!("cargo:rerun-if-changed=litepilot.ico");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    // The Google OAuth client for memory sync, kept out of git: google-oauth.json is the file Google Cloud
+    // Console downloads for a "Desktop app" client ({"installed": {"client_id", "client_secret"}}). Without
+    // it the build works and Settings says sync isn't set up in this copy.
+    println!("cargo:rerun-if-changed=google-oauth.json");
+    let oauth = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("google-oauth.json");
+    if let Some(v) = std::fs::read_to_string(&oauth).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+        let c = if v["installed"].is_object() { &v["installed"] } else { &v };
+        for (k, env) in [("client_id", "LITEPILOT_GOOGLE_CLIENT_ID"), ("client_secret", "LITEPILOT_GOOGLE_CLIENT_SECRET")] {
+            if let Some(s) = c[k].as_str() { println!("cargo:rustc-env={env}={s}"); }
+        }
+    }
     if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
         let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());

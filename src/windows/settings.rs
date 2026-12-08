@@ -27,8 +27,7 @@ const WM_MODELS: u32 = WM_APP + 7;
 /// Something finished in the background (the engine download, the GPU list): rebuild the rows. lParam: Box<String> status, or 0.
 const WM_REBUILD: u32 = WM_APP + 8;
 /// Posted to open the folder picker once the key handler has finished (the dialog pumps messages).
-const WM_LOCALDIR: u32 = WM_APP + 9;
-/// True when the point (client coordinates) is inside the search box drawn above the rows.
+const WM_LOCALDIR: u32 = WM_APP + 9;/// True when the point (client coordinates) is inside the search box drawn above the rows.
 fn in_search(h: HWND, x: i32, y: i32) -> bool {
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(h, &mut rc); }
@@ -38,6 +37,7 @@ fn in_search(h: HWND, x: i32, y: i32) -> bool {
 /// Pages with a search box above their rows.
 fn has_search(p: Page) -> bool { matches!(p, Page::Home | Page::Keys | Page::ManageMem | Page::Models) }
 const CLASS: &str = "LitePilotSettings";
+thread_local! { static SYNC_SEEN: Cell<u64> = const { Cell::new(0) }; }
 
 mod actions;
 mod keyboard;
@@ -56,19 +56,19 @@ const LIMIT_STEPS: [u32; 8] = [50, 100, 200, 500, 1000, 2000, 5000, 10000];
 const CLOSE_STEPS: [u32; 14] = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Home, Subs, Local, LocalModel, Login(&'static str), Api, Models, Startup, Appearance, Keys, Memory, ChatMem, ManageMem, Tidy, ImpExp, Limits, Data, Backup }
+enum Page { Home, Subs, Local, LocalModel, Login(&'static str), Api, Models, Startup, Appearance, Keys, Memory, ChatMem, ManageMem, Tidy, ImpExp, Limits, Sync, Data, Files, Backup }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Icon { G(&'static str), Chatgpt, Claude, Gemini, Meta, Deepseek }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tog { Share, Copilot, CopilotHook, Autostart, Blur, Taskbar, Web, Wrap, Mic, Polish, OnTop, Trim, Close, Warm, TidyOn, TidyAuto, Updates, Arrows, LocalShow }
+enum Tog { Share, Copilot, CopilotHook, Autostart, Blur, Taskbar, Web, Wrap, Mic, Polish, OnTop, Trim, Close, Warm, TidyOn, TidyAuto, Updates, Arrows, LocalShow, GAuto }
 #[derive(Clone, Copy, PartialEq)]
-enum Pick { Theme, Palette, Font, Size, Spacing, Provider, TrimAfter, CloseAfter, MemLimit, TidyModel, MemMode, LocalDevice, LocalLayers, LocalCtx, LocalFlash }
+enum Pick { Theme, Palette, Font, Size, Spacing, Provider, TrimAfter, CloseAfter, MemLimit, TidyModel, MemMode, LocalDevice, LocalLayers, LocalCtx, LocalFlash, GEvery }
 #[derive(Clone, Copy, PartialEq)]
 enum Field { Hotkey, ApiName, ApiUrl, ApiModel, ApiKey, SearchKey, Custom(usize), MemAdd, Passphrase }
 #[derive(Clone, Copy, PartialEq)]
-enum Run { ModelsAll, ModelsNone, UpdateCheck, SignIn, SignOut, ApiSave, ApiRemove, SearchKeyRemove, KeysReset, MemClear, MemTidy, EngineClear, MemPaste, MemPrompt, DataOpen, DataCopy, DataWipe(u8), Export, Import, QuickExport, TidyNow, TidyApply, TidyDiscard, TidyUndo, LocalUse, LocalUseModel, LocalUnload, LocalAddDir, LocalRescan, LocalEngine, LocalReset }
+enum Run { ModelsAll, ModelsNone, UpdateCheck, SignIn, SignOut, ApiSave, ApiRemove, SearchKeyRemove, KeysReset, MemClear, MemTidy, EngineClear, MemPaste, MemPrompt, DataOpen, DataCopy, DataWipe(u8), Export, Import, QuickExport, TidyNow, TidyApply, TidyDiscard, TidyUndo, LocalUse, LocalUseModel, LocalUnload, LocalAddDir, LocalRescan, LocalEngine, LocalReset, GSignIn, GCancel, GSyncNow, GSignOut, GRemove }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { Nav(Page), Jump(Page, usize), Toggle(Tog), Pick(Pick), Field(Field), Run(Run), Key(usize), MemItem(usize), ModelShow(usize), LocalItem(usize), LocalDir(usize), Info, Hint, Preview }
@@ -107,7 +107,8 @@ fn mem_help(st: &St) -> String {
         Some(Kind::Nav(Page::Models)) => "Choose which of this provider's models appear in the model menu, so the list stays short.".into(),
         Some(Kind::ModelShow(_)) => "Space or Enter shows or hides this model in the model menu.".into(),
         Some(Kind::MemItem(_)) => "Press Delete to remove the highlighted fact.".into(),
-        Some(Kind::Run(Run::MemClear | Run::EngineClear)) => "Asks twice: press Enter again to confirm.".into(),
+        Some(Kind::Run(Run::MemClear | Run::EngineClear | Run::GRemove)) => "Asks twice: press Enter again to confirm.".into(),
+        Some(Kind::Nav(Page::Sync)) => "Keep your memories in your own Google Drive, shared by every PC where you sign in.".into(),
         Some(Kind::Run(Run::MemPaste)) => "Reads a list from the clipboard, one fact per line. Repeats and secrets are skipped.".into(),
         Some(Kind::Run(Run::MemPrompt)) => "Paste the prompt into ChatGPT or Claude on the web, copy its answer, then choose Import.".into(),
         _ => {
@@ -148,6 +149,8 @@ fn wipe(st: &mut St, which: u8) -> bool {
     let a = app();
     let d = a.data.clone();
     let mut ok = true;
+    // Deleting everything signs out of Google first, so the empty list is not synced to the other PCs.
+    if which == 9 { super::gsync::sign_out(); }
     if which == 0 || which == 9 { ok &= clear_dir(&d.join("chats")); }
     if which == 1 || which == 9 { ok &= clear_dir(&d.join("attachments")); }
     if which == 2 || which == 9 { ok &= memory_store::save(&d, &[]) & clear_dir(&d.join("mem")); st.mem.clear(); app::forget_memory_undo(); }
@@ -358,6 +361,17 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             1
         }
         WM_TIMER if wp == 77 => {
+            // A Google sync finished, changed the list, or the sign-in moved on: show it.
+            let gen = super::gsync::generation();
+            if SYNC_SEEN.get() != gen && with(|st| st.edit.is_none()).unwrap_or(false) {
+                SYNC_SEEN.set(gen);
+                with(|st| {
+                    if matches!(st.page, Page::ChatMem | Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits | Page::Data | Page::Files) { st.mem = memory_store::load(&app::mem_dir()); }
+                    if matches!(st.page, Page::ChatMem | Page::ManageMem | Page::Sync | Page::Data | Page::Files) { rebuild(st); }
+                });
+                refit(h);
+                InvalidateRect(h, std::ptr::null(), 0);
+            }
             // The caret blinks only while the search box has the typing.
             let shown = with(|st| has_search(st.page) && st.edit.is_none() && st.capture.is_none()).unwrap_or(false) && !SEARCH_BLUR.get();
             if shown {

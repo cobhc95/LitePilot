@@ -261,7 +261,7 @@ pub(super) unsafe fn paint(h: HWND, dc: HDC, st: &mut St) {
         round(dc, &full, base, if focused { Some(a.theme.accent) } else { None }, s(14));
         if let Some((_, hsv, bar)) = pk { paint_picker(dc, &f, &full, base, hsv, bar); }
         let icon_rc = RECT { left: rr.left + s(14), top: rr.top, right: rr.left + s(36), bottom: rr.bottom };
-        let icon_color = if matches!(r.kind, Kind::Run(Run::MemClear | Run::EngineClear | Run::DataWipe(_))) { DANGER } else if matches!(r.kind, Kind::Info) && st.signed_in && matches!(st.page, Page::Login(_)) { a.theme.accent } else { a.theme.muted };
+        let icon_color = if matches!(r.kind, Kind::Run(Run::MemClear | Run::EngineClear | Run::DataWipe(_) | Run::GRemove)) { DANGER } else if matches!(r.kind, Kind::Info) && st.signed_in && matches!(st.page, Page::Login(_)) { a.theme.accent } else { a.theme.muted };
         paint_logo(dc, r.icon, &f, &icon_rc, icon_color);
         let rx = rr.right - s(14);
         // Right side by kind.
@@ -331,7 +331,7 @@ pub(super) unsafe fn paint(h: HWND, dc: HDC, st: &mut St) {
         // Title and the line under it.
         let tr = RECT { left: rr.left + s(46), top: rr.top, right: right.max(rr.left + s(120)), bottom: rr.bottom };
         let primary = matches!(r.kind, Kind::Run(Run::SignIn | Run::ApiSave | Run::LocalUse | Run::LocalUseModel));
-        let danger = matches!(r.kind, Kind::Run(Run::MemClear | Run::EngineClear | Run::DataWipe(_)));
+        let danger = matches!(r.kind, Kind::Run(Run::MemClear | Run::EngineClear | Run::DataWipe(_) | Run::GRemove));
         let tcol = if danger { DANGER } else if primary { a.theme.accent } else { a.theme.text };
         if r.sub.is_empty() {
             text(dc, f.body, &r.title, tr, tcol, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);

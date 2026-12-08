@@ -21,19 +21,28 @@ unsafe fn crypt(input: &[u8], protect: bool) -> Option<Vec<u8>> {
     Some(v)
 }
 
-pub fn load(data: &Path) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(file(data)) else { return vec![] };
+pub fn load(data: &Path) -> Vec<String> { load_file(&file(data)) }
+
+/// A list from an encrypted file (the facts list, or the copy kept from the last Google sync). Empty if none.
+pub fn load_file(path: &Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else { return vec![] };
     unsafe { crypt(&bytes, false) }.and_then(|b| String::from_utf8(b).ok()).map(|s| memory::from_json(&s)).unwrap_or_default()
 }
 
-pub fn save(data: &Path, list: &[String]) -> bool {
-    let path = file(data);
-    // The plain-text copy for Claude's lookup is rebuilt from the saved list on the next message.
-    let _ = std::fs::remove_file(facts_file(data));
-    if list.is_empty() { return std::fs::remove_file(&path).is_ok() || !path.exists(); }
+/// Writes a list encrypted, through a temporary file so a crash can't leave half a file. Empty removes it.
+pub fn save_file(path: &Path, list: &[String]) -> bool {
+    if list.is_empty() { return std::fs::remove_file(path).is_ok() || !path.exists(); }
     let Some(enc) = (unsafe { crypt(memory::to_json(list).as_bytes(), true) }) else { return false };
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, enc).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+    std::fs::write(&tmp, enc).is_ok() && std::fs::rename(&tmp, path).is_ok()
+}
+
+pub fn save(data: &Path, list: &[String]) -> bool {
+    // The plain-text copy for Claude's lookup is rebuilt from the saved list on the next message.
+    let _ = std::fs::remove_file(facts_file(data));
+    let ok = save_file(&file(data), list);
+    if ok { super::gsync::changed(data); }
+    ok
 }
 
 fn facts_file(data: &Path) -> std::path::PathBuf { data.join("engine-memory").join("claude").join("FACTS.md") }

@@ -7,6 +7,7 @@ pub mod compact;
 pub mod copilot_key;
 pub mod diag;
 pub mod fix;
+pub mod gsync;
 pub mod history;
 pub mod keys;
 pub mod local;

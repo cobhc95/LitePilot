@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Held while the list is read, changed and saved, so a tidy and an edit never overwrite each other.
-static LIST: Mutex<()> = Mutex::new(());
+pub(super) static LIST: Mutex<()> = Mutex::new(());
 
 /// Everything a tidy needs, captured on the window's thread.
 #[derive(Clone)]
