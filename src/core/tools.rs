@@ -195,8 +195,12 @@ fn decode_pct(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
+        // Bytes, not a slice of the text: a non-ASCII letter after '%' would cut a character in half.
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+            let hex = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hex(b[i + 1]) * 16 + hex(b[i + 2]));
+            i += 3;
+            continue;
         }
         out.push(if b[i] == b'+' { b' ' } else { b[i] });
         i += 1;
@@ -211,7 +215,10 @@ pub fn entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out += &rest[..i];
         let after = &rest[i..];
-        let end = after[..after.len().min(12)].find(';');
+        // An entity is at most a dozen bytes; stop the look-ahead on a character boundary (text like "&’" crashed here).
+        let mut lim = after.len().min(12);
+        while !after.is_char_boundary(lim) { lim -= 1; }
+        let end = after[..lim].find(';');
         let (rep, used) = match end {
             Some(e) => {
                 let name = &after[1..e];
@@ -513,6 +520,17 @@ pub fn place_report(query: &str, places: &Value, forecast: Option<&Value>, now_u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_english_text_near_entities_and_escapes_does_not_crash() {
+        // The crash: a curly apostrophe straddling the 12-byte entity look-ahead.
+        assert_eq!(entities("Tom &amp; Jerry&’s café"), "Tom & Jerry&’s café");
+        assert_eq!(entities("AT&T’s—“new” plan &rsquo; ok"), "AT&T’s—“new” plan \u{2019} ok");
+        assert_eq!(entities("&é日本語テキスト&amp;"), "&é日本語テキスト&");
+        for s in ["&", "&;", "&#", "&#x;", "a&€€€€€€", "&日本語日本語"] { let _ = entities(s); }
+        assert_eq!(decode_pct("a%20b+c%C3%A9"), "a b cé");
+        assert_eq!(decode_pct("%é%ZZ%4"), "%é%ZZ%4");
+    }
 
     #[test]
     fn tool_calls_collect_and_go_back_in_each_format() {

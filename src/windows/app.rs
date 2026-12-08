@@ -2157,6 +2157,10 @@ mod api_tools_live {
         let key = secrets::get(&p.id);
         let (f, base) = crate::core::models::route(&data, &p.id, &p.model, ApiFormat::OpenAi, &p.base_url);
         let system = format!("{}{}", need::SAVE_RULE.trim_start(), crate::core::tools::ASK);
+        // Counted like the app counts it (into a scratch folder), so the spend path runs too.
+        let spend_dir = std::env::temp_dir().join(format!("lp-spend-ds-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&spend_dir);
+        let _bill = crate::core::spend::bill_to(&spend_dir, &p.id);
         let mut chat: Vec<Msg> = vec![];
         let qs = std::env::var("LP_QS").unwrap_or_else(|_| "hi!|Is the Barclays on High Street in Colchester open right now?|What's the newest stable Rust version?|How much free space is on my C: drive?|thanks, that's all".into());
         for q in qs.split('|') {
