@@ -1,4 +1,4 @@
-﻿//! Tray process, hotkeys, popup window. Idle means blocked in GetMessage: no timers, no polling.
+//! Tray process, hotkeys, popup window. Idle means blocked in GetMessage: no timers, no polling.
 use super::util::*;
 use super::{actions_view, attach_win, bubbles, chip_menu, cli, code, history_view, http, images, key_badges, memory_store, rtf, secrets, settings, thumbs, tile_menu};
 use crate::core::{config::*, history, keys, memory, need, protocol::*, Msg};
@@ -1090,7 +1090,8 @@ pub(super) fn send_text(text: String) {
                 if super::resident::diag_on() { let _ = std::fs::write(data.join(super::diag::TURN_FILE), gen.to_string()); }
                 // A message about a PC problem may get fixes proposed (core::fix), each run only once the user approves it.
                 let fix_rule = if crate::core::fix::wanted(&last_user) { crate::core::fix::RULE } else { "" };
-                let extra = format!("{attached}{}{fix_rule}", plan.extra);
+                let save_now = if mode == "local" && memory::wants_save(&last_user) { need::SAVE_NOW } else { "" };
+                let extra = format!("{attached}{}{fix_rule}{save_now}", plan.extra);
                 // A reply that is only an escalation tag is held back and the message sent again with what was asked
                 // for, once per kind; a tag is never shown, a repeated one gets a plain answer instead.
                 let gate = super::turn_plan::Gate::new(true, &sink);
@@ -1123,6 +1124,11 @@ pub(super) fn send_text(text: String) {
             extra += &api_extras(&last_user, mode);
             extra += &crate::core::tools::usage(&pick);
             let mut msgs = req_msgs.clone();
+            // A local model with no vision add-on refuses any message carrying a picture, the chat's earlier ones too.
+            if crate::core::local::is_builtin(&p.base_url) && msgs.iter().any(|m| crate::core::attach::has_image(&m.text)) && !super::local::sees_images(&p.model) {
+                if crate::core::attach::has_image(&last_user) { return sink(Event::Error(no_vision_text(&p.model))); }
+                for m in msgs.iter_mut() { m.text = crate::core::attach::without_images(&m.text); }
+            }
             if let Some(m) = msgs.last_mut().filter(|m| m.role == "user" && !extra.trim().is_empty()) { m.text += &format!("\n\n{}", extra.trim_start()); }
             let (f, base) = crate::core::models::route(&data, &p.id, &p.model, f, &p.base_url);
             let effort = crate::core::models::effective_effort(&data, &p.id, &p.model, &p.effort);
@@ -1132,9 +1138,87 @@ pub(super) fn send_text(text: String) {
                 if super::local::running().as_deref() != Some(p.model.as_str()) { unsafe { SetTimer(hwnd as HWND, ID_LOADBAR, 150, None); } }
                 if let Err(e) = super::local::ensure(&p.model, &|s| sink(Event::Phase(s.into()))) { return sink(Event::Error(e)); }
             }
-            api_turn(f, &base, &p.model, &secrets::get(&p.id), &msgs, &att, &system, &effort, pick, search, &cancel, &sink);
+            let key = secrets::get(&p.id);
+            // The saved facts the chat is about, whatever the list's size, so a correction can name the old one.
+            let ctx: Vec<&str> = req_msgs.iter().rev().skip(1).take(4).map(|m| m.text.as_str()).collect();
+            let about = if mode == "off" { String::new() } else { memory::for_message(&memory_store::load(&mem_dir), &last_user, &ctx) };
+            let save = if mode == "off" { None } else { Some((last_user.as_str(), about.as_str(), req_msgs.as_slice())) };
+            api_reply(f, &base, &p.model, &key, &msgs, &att, &system, &effort, pick, search, &cancel, save, &sink);
         }
     });
+}
+
+/// Why a picture can't go to this local model, and which ones can take it.
+fn no_vision_text(model: &str) -> String {
+    let name = super::local::models().into_iter().find(|m| m.id == model).map_or_else(|| "This model".to_string(), |m| m.name);
+    let can = super::local::vision_models();
+    if can.is_empty() {
+        format!("{name} can't see pictures, and none of your local models has a vision add-on (an mmproj file in its folder). Send the message without the picture, or use an online account.")
+    } else {
+        format!("{name} can't see pictures. Switch to {} to ask about it, or send the message without the picture.", can.join(", "))
+    }
+}
+
+/// `api_turn`, and then, when the user asked to save something (or stated a fact the reply claims it saved) but the
+/// reply has no [[remember:]] line, one short request that writes the line, added to the end of the reply so
+/// `finish` saves it like any other. Small local models often just say "Got it." `save`: the user's message, the
+/// related saved facts, and the chat as the user wrote it (without this message's extras).
+#[allow(clippy::too_many_arguments)]
+fn api_reply(f: ApiFormat, base: &str, model: &str, key: &str, msgs: &[Msg], att: &std::path::Path, system: &str, effort: &str,
+    pick: crate::core::tools::Pick, web: bool, cancel: &Cancel, save: Option<(&str, &str, &[Msg])>, sink: &dyn Fn(Event)) {
+    use std::cell::{Cell, RefCell};
+    let (reply, done) = (RefCell::new(String::new()), Cell::new(false));
+    api_turn(f, base, model, key, msgs, att, system, effort, pick, web, cancel, &|e: Event| match e {
+        Event::Text(t) => { reply.borrow_mut().push_str(&t); sink(Event::Text(t)); }
+        Event::Done => done.set(true),
+        other => sink(other),
+    });
+    if !done.get() { return; }
+    let reply = reply.into_inner();
+    if let Some((user, related, chat)) = save {
+        let missing = !reply.contains("[[remember:") && (memory::wants_save(user) || (need::states_fact(user) && memory::claims_saved(&reply)));
+        if missing && !cancel.stopped() {
+            sink(Event::Status("Saving to memory".into()));
+            let lines = memory_lines(f, base, model, key, att, chat, &reply, related);
+            if !lines.is_empty() && !cancel.stopped() { sink(Event::Text(format!("\n\n{lines}"))); }
+        }
+    }
+    if !cancel.stopped() { sink(Event::Done); }
+}
+
+/// Asks the model, in one plain request, for the save lines the reply left out: `[[forget: old]]` for a fact it
+/// corrects, then `[[remember: fact]]`. Empty when there is nothing to save or the request failed.
+#[allow(clippy::too_many_arguments)]
+fn memory_lines(f: ApiFormat, base: &str, model: &str, key: &str, att: &std::path::Path, chat: &[Msg], reply: &str, related: &str) -> String {
+    use std::cell::RefCell;
+    let clip = |t: &str| -> String { let t = t.trim(); if t.chars().count() > 600 { format!("{}\u{2026}", t.chars().take(600).collect::<String>()) } else { t.to_string() } };
+    let mut convo: Vec<String> = chat.iter().filter(|m| m.role == "user" || m.role == "assistant").rev().take(6)
+        .map(|m| format!("{}: {}", if m.role == "user" { "User" } else { "Assistant" }, clip(&m.text))).collect();
+    convo.reverse();
+    convo.push(format!("Assistant: {}", clip(reply)));
+    let saved = if related.trim().is_empty() { String::new() } else { format!("\n\nSaved facts that may relate:{}", related.split_once(':').map_or(related, |x| x.1)) };
+    let prompt = format!("The chat so far:\n\n{}{saved}\n\nThe user's last message asks to save something to their memory. Write the lasting fact or \
+facts about the user it means, each on its own line as [[remember: the fact in full, under 200 characters, e.g. Your laptop has 16 GB of RAM]]. \
+If one corrects a saved fact listed above, write [[forget: that saved fact, copied exactly]] on the line before it, and make the new \
+fact the old one with the correction, keeping everything else it said. Write only these lines, \
+or NONE if there is nothing to save. Never save passwords, keys or other secrets.", convo.join("\n\n"));
+    let mut r = build_request_tools(f, base, model, key, &[Msg::new("user", &prompt)], att, "You keep a short list of facts about the user for their assistant.",
+        "", &serde_json::Value::Null, &[], false);
+    // A local engine: no thinking first, this is a one-line job.
+    if crate::core::local::is_builtin(base) {
+        if let Ok(mut b) = serde_json::from_str::<serde_json::Value>(&r.body) { b["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false}); r.body = b.to_string(); }
+    }
+    let (text, err) = (RefCell::new(String::new()), RefCell::new(false));
+    http::stream(&r, f, &http::HttpCancel::default(), &|e| match e {
+        Event::Text(t) => text.borrow_mut().push_str(&t),
+        Event::Error(_) => *err.borrow_mut() = true,
+        _ => {}
+    });
+    if err.into_inner() { return String::new(); }
+    let text = text.into_inner();
+    let (rest, facts) = memory::split_remember(&text);
+    let (_, drops) = memory::split_forget(&rest);
+    drops.iter().map(|d| format!("[[forget: {d}]]")).chain(facts.iter().map(|x| format!("[[remember: {x}]]"))).collect::<Vec<_>>().join("\n")
 }
 
 fn finish(a: &mut App) {
@@ -1181,11 +1265,18 @@ fn finish(a: &mut App) {
         done.push(format!("Nothing removed for: {}. To remove a memory, type: remove <its words> from memories", broad.join("; ")));
     }
     // The user asked to delete a memory but nothing was removed: whatever the reply claims, say what is true.
-    let wanted = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| memory::wants_delete(&m.text));
+    let last_user = a.msgs.iter().rev().find(|m| m.role == "user").map(|m| m.text.clone()).unwrap_or_default();
+    let wanted = memory::wants_delete(&last_user);
+    let replied = a.msgs.last().is_some_and(|m| m.role == "assistant");
+    let p = a.cfg.active_profile();
+    let mem_on = memory::effective(&p.memory, p.is_login()) == "local";
     if !forgot.is_empty() { memory_changed(done.join(". ")); }
     else if !done.is_empty() { note(done.join(". ")); }
     else if wanted && broad.is_empty() {
         note("Nothing was removed from memory, whatever the reply above says. To delete, type: remove <words> from memories (for example: remove Glide Studio from memories).".into());
+    } else if mem_on && replied && memory::wants_save(&last_user) {
+        // Same for a save: a reply that says "Got it" saved nothing unless a fact was written.
+        note("Nothing was saved to memory, whatever the reply above says. To save a fact, type: remember that <fact> (for example: remember that my HP laptop has 16 GB of RAM).".into());
     }
     // A stopped or failed reply ends the engine; have the next one ready before the next message.
     warm_engine(false);
@@ -1205,11 +1296,14 @@ fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>, Vec<String>) {
     let p = a.cfg.active_profile().clone();
     if memory::effective(&p.memory, p.is_login()) == "off" { return (vec![], vec![], vec![]); }
     // Deleting, and changing a saved fact (old one out, corrected one in), only when the user asked for it.
-    let asked = a.msgs.iter().rev().find(|m| m.role == "user").is_some_and(|m| memory::asks_change(&m.text));
+    let user = a.msgs.iter().rev().find(|m| m.role == "user").map(|m| m.text.clone()).unwrap_or_default();
     let Some(m) = a.msgs.last_mut() else { return (vec![], vec![], vec![]) };
     if m.role != "assistant" { return (vec![], vec![], vec![]); }
     let (kept, facts) = memory::split_remember(&m.text);
     let (kept, drops) = memory::split_forget(&kept);
+    // A correction the user gave ("it has 16 GB", "add that to memory") swaps the old fact for the new one: a delete
+    // line counts there too, but only beside a save line, so it replaces rather than wipes.
+    let asked = memory::asks_change(&user) || (!facts.is_empty() && drops.len() <= facts.len() && (memory::wants_save(&user) || need::states_fact(&user)));
     if facts.is_empty() && drops.is_empty() { return (vec![], vec![], vec![]); }
     m.text = kept;
     let mut list = memory_store::load(&mem_dir());
@@ -1228,8 +1322,13 @@ fn save_memory_lines(a: &mut App) -> (Vec<String>, Vec<String>, Vec<String>) {
             }
         }
     }
-    let saved: Vec<String> = facts.iter().filter_map(|f| memory::add(&mut list, f).ok()).collect();
-    if (!saved.is_empty() || !forgot.is_empty()) && !memory_store::save(&mem_dir(), &list) { note("Couldn't save the memory file.".into()); return (vec![], vec![], vec![]); }
+    let mut saved: Vec<String> = facts.iter().filter_map(|f| memory::add(&mut list, f).ok()).collect();
+    let changed = !saved.is_empty();
+    // A fact already in the list is still the user's answer to "save that"; it shows as kept, not as a failure.
+    if !changed {
+        if let Some(f) = facts.first().filter(|f| memory::add(&mut list.clone(), f) == Err("Already remembered.".into())) { saved.push(format!("{f} (already saved)")); }
+    }
+    if (changed || !forgot.is_empty()) && !memory_store::save(&mem_dir(), &list) { note("Couldn't save the memory file.".into()); return (vec![], vec![], vec![]); }
     if !forgot.is_empty() { a.mem_undo = Some(before); }
     render_keep();
     (saved, forgot, broad)
@@ -1331,6 +1430,7 @@ Now write your answer for the user as normal text, using the tool results above.
 fn api_extras(last_user: &str, mode: &str) -> String {
     let mut s = String::new();
     if crate::core::fix::wanted(last_user) { s += crate::core::fix::RULE; }
+    if mode != "off" && memory::wants_save(last_user) { s += need::SAVE_NOW; }
     if need::about_time(last_user) || (mode != "off" && need::states_fact(last_user)) { s += &super::turn_plan::now_line(); }
     s
 }
@@ -2081,4 +2181,77 @@ A: {}", steps.borrow(), text.borrow());
         assert!(!text.borrow().trim().is_empty());
     }
 
+    /// A local vision model (LP_LOCAL, default Gemma) is loaded with its add-on and reads a picture (LP_IMG, a PNG
+    /// whose text it should repeat, given as LP_IMG_WORD); gpt-oss is text-only and says so plainly.
+    #[test]
+    #[ignore = "loads a real local model"]
+    fn local_model_sees_a_picture() {
+        let img = PathBuf::from(std::env::var("LP_IMG").expect("LP_IMG"));
+        let word = std::env::var("LP_IMG_WORD").expect("LP_IMG_WORD").to_lowercase();
+        let want = std::env::var("LP_LOCAL").unwrap_or_else(|_| "gemma".into()).to_lowercase();
+        let all = crate::windows::local::models();
+        let m = all.iter().find(|m| m.name.to_lowercase().contains(&want)).expect("that model");
+        assert!(crate::windows::local::sees_images(&m.id), "{} has no vision add-on", m.name);
+        let oss = all.iter().find(|m| m.name.to_lowercase().contains("oss")).expect("gpt-oss");
+        assert!(!crate::windows::local::sees_images(&oss.id));
+        println!("NO VISION: {}", no_vision_text(&oss.id));
+        crate::windows::local::ensure(&m.id, &|_| {}).expect("engine");
+        let q = format!("What word is written in this picture? Answer with just the word. {}", crate::core::attach::token(img.file_name().unwrap().to_str().unwrap()));
+        let text = RefCell::new(String::new());
+        let errs = RefCell::new(Vec::<String>::new());
+        api_turn(ApiFormat::OpenAi, crate::core::local::BASE_URL, &m.id, "", &[Msg::new("user", q)], img.parent().unwrap(), "", "",
+            crate::core::tools::pick(&["x"], false), false, &Cancel::default(), &|e| match e {
+                Event::Text(t) => text.borrow_mut().push_str(&t),
+                Event::Error(e) => errs.borrow_mut().push(e),
+                _ => {}
+            });
+        let t = text.into_inner();
+        println!("{}: {t} {:?}", m.name, errs.borrow());
+        assert!(t.to_lowercase().contains(&word), "{t}");
+    }
+
+    /// The 0.1.94 report: "it has 16GB of ram" then "pls add that to memory" got "Got it." and nothing saved. Replays
+    /// that chat on a local model (LP_LOCAL, default gpt-oss) and checks the reply ends with a save line for 16 GB,
+    /// replacing the 8 GB fact.
+    #[test]
+    #[ignore = "loads a real local model"]
+    fn local_model_saves_when_asked() {
+        let data = crate::windows::util::data_dir();
+        let mut p = Config::default().active_profile().clone();
+        p.id = "local-test".into(); p.kind = "openai".into(); p.base_url = crate::core::local::BASE_URL.into();
+        let list = find_models(&p, "", &data).expect("models");
+        let want = std::env::var("LP_LOCAL").unwrap_or_else(|_| "oss".into()).to_lowercase();
+        p.model = list.iter().find(|m| m.name.to_lowercase().contains(&want)).expect("that model").id.clone();
+        crate::windows::local::ensure(&p.model, &|_| {}).expect("engine");
+        let facts: Vec<String> = vec!["You tried an HP OmniBook Aero 13.3-inch laptop with a Ryzen AI 7 350 and 8 GB of RAM, then went back to your Lenovo Yoga 6.".into(),
+            "You play an ESP E-II Horizon guitar.".into()];
+        let chat = vec![Msg::new("user", "do you have my HP laptop info"),
+            Msg::new("assistant", "Yes. The HP OmniBook Aero you tried was a 13.3-inch laptop with a Ryzen AI 7 350 and 8 GB of RAM."),
+            Msg::new("user", "it has 16GB of ram"),
+            Msg::new("assistant", "Got it. I\u{2019}ll remember that the HP OmniBook Aero you tried has 16 GB of RAM."),
+            Msg::new("user", "pls add that to memory")];
+        let q = "pls add that to memory";
+        let system = format!("{}\n\n{}{}", memory::block(&facts).trim_start(), need::SAVE_RULE.trim_start(), crate::core::tools::ASK);
+        let mut msgs = chat.clone();
+        msgs.last_mut().unwrap().text += &format!("\n\n{}", api_extras(q, "local").trim_start());
+        let ctx: Vec<&str> = chat.iter().rev().skip(1).take(4).map(|m| m.text.as_str()).collect();
+        let about = memory::for_message(&facts, q, &ctx);
+        let (text, steps) = (RefCell::new(String::new()), RefCell::new(Vec::<String>::new()));
+        let pick = crate::core::tools::pick(&[q], false);
+        api_reply(ApiFormat::OpenAi, crate::core::local::BASE_URL, &p.model, "", &msgs, &data.join("attachments"), &system, "", pick, false,
+            &Cancel::default(), Some((q, about.as_str(), chat.as_slice())), &|e| match e {
+                Event::Text(t) => text.borrow_mut().push_str(&t),
+                Event::Status(s) => steps.borrow_mut().push(s),
+                Event::Error(m) => steps.borrow_mut().push(format!("ERROR {m}")),
+                _ => {}
+            });
+        let t = text.into_inner();
+        println!("STEPS: {:?}\nA: {t}", steps.borrow());
+        let (_, saved) = memory::split_remember(&t);
+        assert!(saved.iter().any(|f| f.contains("16")), "no 16 GB save line: {t}");
+        // And the fallback alone, for a reply that only says "Got it.".
+        let lines = memory_lines(ApiFormat::OpenAi, crate::core::local::BASE_URL, &p.model, "", &data.join("attachments"), &chat, "Got it.", &about);
+        println!("FALLBACK: {lines}");
+        assert!(lines.contains("[[remember:") && lines.contains("16"), "{lines}");
+    }
 }

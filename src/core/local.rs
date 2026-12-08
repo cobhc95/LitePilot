@@ -103,6 +103,21 @@ fn is_main_gguf(file: &str) -> bool {
     match split_part(&l) { Some(n) => n == 1, None => true }
 }
 
+/// The vision add-on (mmproj) for a model, from the files in its folder: one naming the model wins over a generic
+/// "mmproj-F32.gguf", and a smaller precision (BF16, F16) over F32. None for a text-only model.
+pub fn pick_projector(model_file: &str, files: &[String]) -> Option<String> {
+    let stem = file_stem_name(model_file).to_ascii_lowercase();
+    // The model's name without its packing ("qwen4-35b-a3b"), to match "mmproj-Qwen4-35B-A3B-BF16.gguf".
+    let base: Vec<&str> = stem.split(['-', ' ']).filter(|t| !t.is_empty() && !packing(t)).collect();
+    files.iter().filter(|f| { let l = f.to_ascii_lowercase(); l.starts_with("mmproj") && l.ends_with(".gguf") })
+        .min_by_key(|f| {
+            let l = f.to_ascii_lowercase();
+            let words: Vec<&str> = l.trim_end_matches(".gguf").split(['-', ' ']).collect();
+            let named = !base.is_empty() && base.iter().all(|b| words.contains(b));
+            (!named, l.contains("f32"), l.len())
+        }).cloned()
+}
+
 fn split_part(l: &str) -> Option<u32> {
     let stem = l.strip_suffix(".gguf")?;
     let (head, total) = stem.rsplit_once("-of-")?;
@@ -266,6 +281,17 @@ Available devices:
         let names: Vec<String> = find(&[d.clone()]).into_iter().map(|g| g.name).collect();
         assert_eq!(names, ["a-Q4", "a-Q8_0", "B"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn picks_the_vision_add_on() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick_projector("Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
+            &s(&["mmproj-F32.gguf", "mmproj-Qwen4-35B-A3B-BF16.gguf", "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"])).as_deref(), Some("mmproj-Qwen4-35B-A3B-BF16.gguf"));
+        assert_eq!(pick_projector("gemma-4-12B-it-QAT-Q4_0.gguf", &s(&["gemma-4-12B-it-QAT-Q4_0.gguf", "mmproj-gemma-4-12B-it-QAT-BF16.gguf"])).as_deref(),
+            Some("mmproj-gemma-4-12B-it-QAT-BF16.gguf"));
+        assert_eq!(pick_projector("x-Q4.gguf", &s(&["mmproj-F32.gguf", "mmproj-F16.gguf"])).as_deref(), Some("mmproj-F16.gguf"));
+        assert_eq!(pick_projector("gpt-oss-20b-MXFP4.gguf", &s(&["gpt-oss-20b-MXFP4.gguf"])), None);
     }
 
     #[test]

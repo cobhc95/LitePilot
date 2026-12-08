@@ -49,6 +49,19 @@ fn home() -> PathBuf { PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_d
 /// The GGUF models on this PC.
 pub fn models() -> Vec<Gguf> { l::find(&l::model_roots(&home(), &data_dir())) }
 
+/// The vision add-on (mmproj) beside a model file, when it has one: then the model can be sent images.
+fn projector(model: &std::path::Path) -> Option<PathBuf> {
+    let dir = model.parent()?;
+    let files: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.file_name().to_str().map(String::from)).collect();
+    l::pick_projector(model.file_name()?.to_str()?, &files).map(|f| dir.join(f))
+}
+
+/// Whether the local model `id` can see images (its folder has a vision add-on).
+pub fn sees_images(id: &str) -> bool { models().into_iter().find(|m| m.id == id).is_some_and(|m| projector(&m.path).is_some()) }
+
+/// The local models that can see images, by name.
+pub fn vision_models() -> Vec<String> { models().into_iter().filter(|m| projector(&m.path).is_some()).map(|m| m.name).collect() }
+
 /// Ends the engine (another model was picked, or the app is closing).
 fn stop(r: Running) {
     let mut r = r;
@@ -74,12 +87,16 @@ pub fn ensure(model: &str, phase: &dyn Fn(&str)) -> Result<(), String> {
         .ok_or_else(|| format!("The model file \u{201C}{model}\u{201D} wasn't found. Pick a model again from the list."))?;
     if !server_exe().exists() { install(phase)?; }
     phase(&format!("Loading {}", m.name));
+    // A vision model's add-on goes with it, so it can be sent images (and pasted screenshots).
+    // (Kept out of `args`, which is what a running engine is compared against.)
+    let mut run_args = args.clone();
+    if let Some(p) = projector(&m.path) { run_args.extend(["--mmproj".into(), p.to_string_lossy().into_owned()]); }
     let log = std::fs::File::create(log_file()).map_err(|e| format!("Couldn't write the engine log: {e}"))?;
     let mut c = hidden(&server_exe().to_string_lossy());
     c.current_dir(engine_dir())
         .args(["--host", "127.0.0.1", "--port", &l::PORT.to_string(), "-m"]).arg(&m.path)
         // The model's own options (Settings > Local models), with chat templates that understand tool calls.
-        .args(&args).args(["--alias", model])
+        .args(&run_args).args(["--alias", model])
         .stdin(std::process::Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
     let child = c.spawn().map_err(|e| format!("Couldn't start the local engine: {e}"))?;
     let job = job_for(&child);

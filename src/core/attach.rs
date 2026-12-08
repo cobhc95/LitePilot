@@ -114,6 +114,17 @@ pub fn content(f: ApiFormat, text: &str, dir: &Path, budget: &mut u64) -> Value 
     Value::Array(parts)
 }
 
+/// Whether `text` has a picture attached.
+pub fn has_image(text: &str) -> bool { names(text).iter().any(|n| matches!(kind(n), Kind::Image(_))) }
+
+/// The text with its picture marks made plain words ("[picture: a.png]"), so the pictures aren't sent: for a model
+/// that can't see them, which would refuse the whole message.
+pub fn without_images(text: &str) -> String {
+    let mut t = text.to_string();
+    for n in names(text).into_iter().filter(|n| matches!(kind(n), Kind::Image(_))) { t = t.replace(&token(&n), &format!("[picture: {n}]")); }
+    t
+}
+
 /// For the CLIs: text files and notes to add after the prompt, and the pictures/PDFs to hand over separately.
 pub fn for_cli(text: &str, dir: &Path) -> (String, Vec<PathBuf>) {
     let (mut extra, mut media) = (String::new(), Vec::new());
@@ -150,6 +161,14 @@ mod tests {
         let t = format!("see {} and {} and {} and {}", token("a.png"), token("b.txt"), token("a.png"), token("..\\x"));
         assert_eq!(names(&t), vec!["a.png", "b.txt"]);
         assert!(names("no marks").is_empty());
+    }
+    #[test]
+    fn pictures_can_be_left_out() {
+        let t = format!("look {} and {}", token("shot.png"), token("notes.txt"));
+        assert!(has_image(&t) && !has_image(&token("notes.txt")));
+        let plain = without_images(&t);
+        assert_eq!(names(&plain), vec!["notes.txt"]);
+        assert!(plain.contains("[picture: shot.png]"));
     }
     #[test]
     fn base64_matches_known_values() {

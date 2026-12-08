@@ -169,6 +169,11 @@ words, never a summary like \"age\"). To correct one: [[forget: the old fact]] t
 on these lines and hides them; never say you saved, removed or changed anything unless your reply ends with them. The user can type \
 \"manage memories\" to edit the list.";
 
+/// Sent with a message that asks to save something ("add that to memory"): small models often just say "Got it".
+pub const SAVE_NOW: &str = " The user is asking you to save something to memory. Your reply must end with [[remember: the fact written \
+out in full, e.g. Your laptop has 16 GB of RAM]] on its own line, after [[forget: the old saved fact, copied exactly]] if it corrects one (then the new fact keeps everything else \
+the old one said).";
+
 #[cfg(test)]
 mod tests {
     use super::*;

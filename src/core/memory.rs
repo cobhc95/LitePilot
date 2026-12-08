@@ -111,6 +111,40 @@ pub fn wants_delete(text: &str) -> bool {
     ["remove", "delete", "erase", "forget", "wipe", "get rid of", "clear"].iter().any(|w| l.contains(w)) && (names_memory(&l) || l.contains("fact"))
 }
 
+/// The user asks for something to be saved to memory in their own words, often pointing back at what was just
+/// said: "pls add that to memory", "save that", "can you remember this?", "remember my laptop has 16 GB",
+/// "keep that in mind". "add milk to the list", "save the file" and "do you remember?" are not.
+pub fn wants_save(text: &str) -> bool {
+    if wants_delete(text) { return false; }
+    let question = text.trim().ends_with('?');
+    let mut s = strip_polite(text.trim().trim_end_matches('?')).to_lowercase();
+    let mut polite = false;
+    loop {
+        let Some(p) = ["please ", "pls ", "plz ", "can you ", "could you ", "would you ", "will you ", "i want you to ", "i'd like you to ", "go ahead and ",
+            "you should ", "just ", "now ", "ok ", "okay ", "ok, ", "okay, ", "and ", "also ", "so ", "then "].iter().find(|p| s.starts_with(*p)) else { break };
+        polite |= p.ends_with("you ") || p.contains("you to") || p.starts_with("pl");
+        s = s[p.len()..].trim().to_string();
+    }
+    if question && !polite { return false; }
+    let first = s.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+    if matches!(first, "remember" | "memorize" | "memorise") { return true; }
+    let pointer = ["that", "this", "it", "these", "those"].iter().any(|w| s.split_whitespace().nth(1).is_some_and(|x| x.trim_matches(|c: char| !c.is_alphanumeric()) == *w));
+    match first {
+        "save" | "add" | "store" | "put" | "write" | "update" | "commit" | "record" => names_memory(&s) || (pointer && matches!(first, "save" | "store" | "record") && s.split_whitespace().count() <= 4),
+        "note" => pointer || s.starts_with("note down"),
+        "keep" => s.contains("in mind"),
+        "make" => s.starts_with("make a note"),
+        _ => false,
+    }
+}
+
+/// A reply that says it saved or will remember something ("Got it. I'll remember...", "Noted", "Saved").
+pub fn claims_saved(reply: &str) -> bool {
+    let l = reply.to_lowercase().replace('\u{2019}', "'");
+    ["i'll remember", "i will remember", "i've remembered", "remembered", "i'll keep that in mind", "i'll keep it in mind", "noted", "saved",
+        "added to memory", "added that to", "added it to", "updated your memory", "updated my memory", "i'll note", "got it"].iter().any(|w| l.contains(w))
+}
+
 /// The message asks to delete or change something (a saved fact among them): "delete that fact", "that's wrong",
 /// "I no longer live there". Only then may a reply's [[forget:]] lines remove anything.
 pub fn asks_change(text: &str) -> bool {
@@ -651,6 +685,18 @@ mod tests {
             assert_eq!(parse_command(t), None, "{t}");
         }
         assert_eq!(parse_command("remove all memories about my old car"), Some(Cmd::ForgetEvery("my old car".into())));
+    }
+    #[test]
+    fn knows_a_save_request() {
+        for t in ["pls add that to memory", "please add that to your memory", "save that", "Save this.", "can you remember this?", "remember my laptop has 16GB",
+            "remember it", "keep that in mind", "ok, add it to memory", "update your memory with that", "note that down", "store that please", "add this to my saved memories"] {
+            assert!(wants_save(t), "{t}");
+        }
+        for t in ["add milk to the shopping list", "save the file", "do you remember?", "remember that film we saw?", "what's in your memory?",
+            "remove that from memory", "note the difference", "keep going", "I remember that day", "write a poem"] {
+            assert!(!wants_save(t), "{t}");
+        }
+        assert!(claims_saved("Got it. I\u{2019}ll remember that.") && claims_saved("Noted!") && !claims_saved("The laptop weighs 1 kg."));
     }
     #[test]
     fn a_delete_removes_only_the_memories_it_names() {
