@@ -614,13 +614,17 @@ fn fit_header() {
         ScreenToClient(a.hwnd, &mut hl);
         let s = |v: i32| v * GetDpiForWindow(a.hwnd).max(96) as i32 / 96;
         let p = RECT { top: a.pill.top + thumbs::height(), ..a.pill };
+        // The typing box's width in the single-row layout, worked out in both layouts, so `single_row_fits`
+        // measures against the box the text would really wrap in.
+        let single_w = (hl.x - s(6) - tl.x - s(8)).max(s(40));
+        SINGLE_ROW_W.store(single_w, Ordering::SeqCst);
         if a.input_lines >= 2 {
             // The text takes the whole width above the controls row.
             let h = p.bottom - p.top - input_row_h() - s(8);
             MoveWindow(a.input, p.left + s(14), p.top + s(6), p.right - p.left - s(28), h, 1);
         } else {
             let h = p.bottom - p.top - s(14);
-            MoveWindow(a.input, tl.x + s(8), p.top + s(7), (hl.x - s(6) - tl.x - s(8)).max(s(40)), h, 1);
+            MoveWindow(a.input, tl.x + s(8), p.top + s(7), single_w, h, 1);
         }
     }
 }
@@ -749,15 +753,19 @@ fn input_max_lines(window_h: i32) -> u32 {
 /// The height of the controls row under the text once the box holds more than one line.
 fn input_row_h() -> i32 { 40 * unsafe { GetDpiForWindow(app().hwnd) }.max(96) as i32 / 96 }
 
+/// The typing box's width in the single-row layout (see `fit_header`).
+static SINGLE_ROW_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 /// Whether this one-line text would still fit in the single-row layout (used so the box doesn't flip back and
-/// forth between the two layouts as the text wraps).
+/// forth between the two layouts as the text wraps). Measured against that box exactly, less its text margins:
+/// an estimate that said "fits" when the box would wrap made each keystroke switch layouts twice.
 pub fn single_row_fits(text: &str) -> bool {
     let a = app();
     unsafe {
         let dpi = GetDpiForWindow(a.hwnd).max(96) as i32;
-        let mut hr: RECT = std::mem::zeroed();
-        GetWindowRect(a.header, &mut hr);
-        let room = (a.pill.right - a.pill.left) - (hr.right - hr.left) - (28 * 3 + 40) * dpi / 96;
+        let margins = SendMessageW(a.input, 0xD4, 0, 0) as u32; // EM_GETMARGINS: left in the low word, right in the high
+        // A little to spare (the caret, and a space typed next) so the switch back happens a few letters early.
+        let room = SINGLE_ROW_W.load(Ordering::SeqCst) - (margins & 0xFFFF) as i32 - (margins >> 16) as i32 - 12 * dpi / 96;
         let dc = GetDC(a.input);
         let old = SelectObject(dc, a.font as _);
         let u = w(text);
