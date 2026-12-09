@@ -804,7 +804,15 @@ fn place_children() {
         let p = RECT { top: a.pill.top + bar, ..a.pill };
         let ph = ph - bar;
         let cy = if multi { p.bottom - row + (row - b) / 2 } else { p.top + (ph - b) / 2 };
+        let mut was: RECT = std::mem::zeroed();
+        GetClientRect(a.view, &mut was);
         MoveWindow(a.view, s(14), s(10), ww - s(14), a.pill.top - s(18), 1);
+        // Windows keeps the chat's old pixels when it changes size and repaints only the strip uncovered, so the
+        // scroll bar and text at the old right edge stayed behind as marks while the window was dragged wider or
+        // narrower. Repaint all of it (drawn off-screen in one go, so this doesn't flicker).
+        let mut now: RECT = std::mem::zeroed();
+        GetClientRect(a.view, &mut now);
+        if now.right != was.right || now.bottom != was.bottom { InvalidateRect(a.view, std::ptr::null(), 0); }
         SendMessageW(a.view, 0xD3, 2, (s(RIGHT_PAD) as isize) << 16); // EM_SETMARGINS: right margin, so text keeps its distance from the edge
         set_card_width();
         if a.small_font.is_null() {
