@@ -2166,11 +2166,12 @@ mod api_tools_live {
     /// A short chat through the user's DeepSeek account the way the app sends it (fixed instructions, extras at the end,
     /// tools only as needed): the tools used, the answer, and the tokens each message is counted as.
     #[test]
-    #[ignore = "uses the real DeepSeek API account"]
+    #[ignore = "uses the real DeepSeek API account (LP_URL picks another, e.g. meta.ai)"]
     fn deepseek_uses_tools() {
         let data = PathBuf::from(std::env::var("APPDATA").unwrap()).join("LitePilot");
         let cfg = Config::load(&data.join("config.json"));
-        let p = cfg.profiles.iter().find(|p| p.base_url.contains("deepseek")).expect("a DeepSeek account").clone();
+        let url = std::env::var("LP_URL").unwrap_or_else(|_| "deepseek".into());
+        let p = cfg.profiles.iter().find(|p| p.base_url.contains(&url)).expect("an API account at LP_URL").clone();
         let key = secrets::get(&p.id);
         let (f, base) = crate::core::models::route(&data, &p.id, &p.model, ApiFormat::OpenAi, &p.base_url);
         let system = format!("{}{}", need::SAVE_RULE.trim_start(), crate::core::tools::ASK);
@@ -2195,7 +2196,7 @@ mod api_tools_live {
                 Event::Error(m) => steps.borrow_mut().push(format!("ERROR {m}")),
                 _ => {}
             });
-            println!("Q: {q}\nPICK: {pick:?}\nSTEPS: {:?}\nTOKENS: {}\nA: {}\n", steps.borrow(), toks.borrow(), text.borrow().chars().take(500).collect::<String>());
+            println!("Q: {q}\nPICK: {pick:?}\nSTEPS: {:?}\nTOKENS: {}\nA: {}\n", steps.borrow(), toks.borrow(), text.borrow().chars().take(4000).collect::<String>());
             chat.push(Msg::new("assistant", text.into_inner()));
         }
     }
