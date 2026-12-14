@@ -247,7 +247,7 @@ fn set_card_width() -> bool {
     }
 }
 
-pub fn rerender() { let a = app(); a.card_tw = 0; set_card_width(); if a.visible && !a.streaming { render_keep(); } }
+pub fn rerender() { let a = app(); a.card_tw = 0; set_card_width(); if a.visible { render_keep(); } }
 
 /// Chat zoom in percent, 50 to 300. RichEdit scales the text, headings, code and bubbles together and wraps
 /// them to the window; cards and tables are re-sized so they still fit (see set_card_width).
@@ -265,7 +265,7 @@ pub fn set_chat_zoom(pct: u32) {
 /// view stays where it was on screen, and a chat scrolled to its end stays at its end.
 pub fn rerender_keeping_place() {
     let a = app();
-    if !a.visible || a.streaming { rerender(); return; }
+    if !a.visible { rerender(); return; }
     unsafe {
         let (pos, _, page) = scroll_range(a.view);
         let at_end = pos >= max_scroll(a.view) - 2;
@@ -1139,9 +1139,11 @@ pub(super) fn send_text(text: String) {
             // The standing instructions are the same every message, so the provider's cache serves them and the chat so
             // far (cached input isn't counted, and costs a fraction). Everything that varies rides at the end of the
             // message instead: related facts, the date and time, the fix rule, and how to use this message's tools.
-            let mut system = memory_store::block_for(&mem_dir, mode);
+            let mut system = String::from(cli::SYSTEM);
+            let mem = memory_store::block_for(&mem_dir, mode);
+            if !mem.trim().is_empty() { system += "\n\n"; system += mem.trim(); }
             // The same save and delete lines as the sign-in accounts ([[remember: ...]], [[forget: ...]]); finish() acts on them.
-            if mode != "off" { if !system.trim().is_empty() { system += "\n\n"; } system += need::SAVE_RULE.trim_start(); }
+            if mode != "off" { system += "\n\n"; system += need::SAVE_RULE.trim_start(); }
             system += crate::core::tools::ASK;
             // "delete that fact", "that's wrong": the fact is the one the last exchange was about, so its facts go along too.
             let mem_query = if memory::asks_change(&last_user) {

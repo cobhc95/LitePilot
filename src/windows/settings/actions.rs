@@ -100,6 +100,7 @@ pub(super) fn set_toggle(h: HWND, st: &mut St, t: Tog, on: bool) {
         Tog::Web => { a.cfg.web_search = on; app::save_config(); st.status = "Saved.".into(); }
         Tog::Wrap => { a.cfg.wrap_tables = on; app::save_config(); app::rerender(); st.status = "Saved.".into(); }
         Tog::Arrows => { a.cfg.arrow_scroll = on; app::save_config(); st.status = "Saved.".into(); }
+        Tog::KeyTips => { a.cfg.key_tips = on; if !on { crate::windows::key_badges::stop(); } app::save_config(); st.status = "Saved.".into(); }
         Tog::Updates => { a.cfg.check_updates = on; app::save_config(); st.status = "Saved.".into(); }
         Tog::GAuto => { let ok = super::super::gsync::set_options(on, super::super::gsync::options().1); st.status = if ok { "Saved.".into() } else { "Couldn't save the sync options.".into() }; rebuild(st); }
         Tog::Polish => { a.cfg.dictation_polish = on; app::save_config(); st.status = "Saved.".into(); }

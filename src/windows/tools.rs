@@ -37,6 +37,8 @@ pub fn run(c: &Call, turn: &mut Turn) -> String {
         "web_search" if turn.searches >= t::MAX_SEARCHES => "Search limit for this reply reached. Answer from the results you have, and say what you couldn't confirm.".into(),
         "read_page" if turn.reads >= t::MAX_READS => "Page limit for this reply reached. Answer from what you have, and say what you couldn't confirm.".into(),
         "web_search" => { turn.searches += 1; search(&arg("query"), turn) }
+        "image_search" if turn.searches >= t::MAX_SEARCHES => "Search limit for this reply reached. Show the pictures you have.".into(),
+        "image_search" => { turn.searches += 1; pictures(&arg("query"), turn) }
         "read_page" => { turn.reads += 1; read(&arg("url"), turn) }
         "place_info" => place(&arg("query"), turn),
         n if n.starts_with(t::PC) => super::diag::call(&n[t::PC.len()..], &a),
@@ -82,6 +84,33 @@ fn search(q: &str, turn: &mut Turn) -> String {
     hits.retain(|h| !t::private_url(&h.url));
     for h in &hits { turn.allow(&h.url); }
     t::hits_text(&q, &hits) + note
+}
+
+/// Bing's copy of each picture an image search found, by the picture's own link: used when the picture's site
+/// won't hand it over (some refuse other sites' visitors), so the reply still shows it.
+static COPIES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Bing's copy of a picture an image search returned, if there is one.
+pub fn copy_of(image: &str) -> Option<String> {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(i, _)| i == image).map(|(_, c)| c.clone())
+}
+
+fn pictures(q: &str, turn: &mut Turn) -> String {
+    if q.is_empty() { return "Give what to find pictures of.".into(); }
+    let q: String = q.chars().take(200).collect();
+    let mut pics = get(&format!("https://www.bing.com/images/search?q={}&setlang=en-GB&adlt=moderate&first=1", t::encode(&q)))
+        .map(|x| t::bing_images(&x)).unwrap_or_default();
+    pics.retain(|p| !t::private_url(&p.image) && !t::private_url(&p.page));
+    pics.truncate(8);
+    let mut c = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    for p in &pics {
+        turn.allow(&p.page);
+        if p.copy.starts_with("https://") { c.push((p.image.clone(), p.copy.clone())); }
+    }
+    let n = c.len();
+    if n > 400 { c.drain(..n - 400); }
+    drop(c);
+    t::pics_text(&q, &pics)
 }
 
 fn read(url: &str, turn: &mut Turn) -> String {

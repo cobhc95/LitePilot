@@ -14,8 +14,7 @@ pub const CODEX_MEMORY: &str = "\n\n(About your memory: facts the user saved in 
 from past chats in the background, about an hour after they end. To save something now, the user can type \"remember that ...\". \
 Memories from the ChatGPT website are not available here.)";
 /// The standing instructions: the same short text for every message, so ordinary chat never restarts the CLI.
-pub const SYSTEM: &str = "You are LitePilot, a concise desktop assistant. Answer directly using Markdown. LitePilot adds the \
-local date and time to messages that need them. Use only tools actually given to you here; never claim others.";
+pub const SYSTEM: &str = "You are LitePilot, a concise desktop assistant for quick questions and answers. Keep replies short and direct by default; only give long or detailed explanations when the user asks. Answer directly using Markdown, and use plain Unicode symbols (like ≥, ≤, ×, ÷, ±, ≈, °, ²) instead of LaTeX math ($...$ or \\ge). LitePilot adds the local date and time to messages that need them. Use only tools actually given to you here; never claim others.";
 /// Sent with a message that asks to see something (see core::need::wants_images), never standing.
 pub const IMAGES: &str = "\n\n(LitePilot can show pictures. Put a Markdown image on its own line whose link is wiki: plus the exact \
 title of an English Wikipedia article whose main photo fits, e.g. ![Colchester Castle](wiki:Colchester Castle), or a direct HTTPS \

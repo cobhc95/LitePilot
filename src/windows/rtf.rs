@@ -55,17 +55,215 @@ fn inline(out: &mut String, s: &str) {
         } else if let Some((img, label, url, r)) = link(rest) {
             if img { image_or_link(out, label, url); } else { link_field(out, label, url); }
             rest = r;
+        } else if let Some((math, r)) = math_span(rest) {
+            esc(out, &math_to_text(math));
+            rest = r;
         } else if rest.starts_with("![") {
             // A picture still arriving ("![label](https://..." with no closing bracket yet): show nothing.
             break;
         } else {
-            let n = rest.char_indices().skip(1).find(|(_, c)| matches!(c, '*' | '`' | '[' | '!')).map_or(rest.len(), |x| x.0);
+            let n = rest.char_indices().skip(1).find(|(_, c)| matches!(c, '*' | '`' | '[' | '!' | '$' | '\\')).map_or(rest.len(), |x| x.0);
             esc(out, &rest[..n]);
             rest = &rest[n..];
         }
     }
     if bold { out.push_str("\\b0 "); }
     if ital { out.push_str("\\i0 "); }
+}
+
+fn math_span(s: &str) -> Option<(&str, &str)> {
+    if let Some(r) = s.strip_prefix("$$") {
+        let (inner, rest) = r.split_once("$$")?;
+        return Some((inner.trim(), rest));
+    }
+    if let Some(r) = s.strip_prefix("\\(") {
+        let (inner, rest) = r.split_once("\\)")?;
+        return Some((inner, rest));
+    }
+    if let Some(r) = s.strip_prefix("\\[") {
+        let (inner, rest) = r.split_once("\\]")?;
+        return Some((inner.trim(), rest));
+    }
+    let r = s.strip_prefix('$')?;
+    if r.is_empty() || r.starts_with(char::is_whitespace) { return None; }
+    let mut prev_bs = false;
+    let mut end = None;
+    for (i, c) in r.char_indices() {
+        if c == '\n' { return None; }
+        if c == '$' && !prev_bs { end = Some(i); break; }
+        prev_bs = c == '\\' && !prev_bs;
+    }
+    let end = end?;
+    let inner = &r[..end];
+    if inner.is_empty() || inner.ends_with(char::is_whitespace) { return None; }
+    // Avoid treating currency ranges like "$10-$20" as math.
+    if inner.starts_with(|c: char| c.is_ascii_digit()) && !inner.contains(['\\', '^', '_', '=', '<', '>']) {
+        return None;
+    }
+    Some((inner, &r[end + 1..]))
+}
+
+fn math_arg(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    if let Some(r) = s.strip_prefix('{') {
+        let mut depth = 1usize;
+        for (i, c) in r.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 { return (&r[..i], &r[i + 1..]); }
+                }
+                _ => {}
+            }
+        }
+        return (r, "");
+    }
+    match s.chars().next() {
+        Some(c) => (&s[..c.len_utf8()], &s[c.len_utf8()..]),
+        None => ("", ""),
+    }
+}
+
+fn sup_char(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '⁰', '1' => '¹', '2' => '²', '3' => '³', '4' => '⁴',
+        '5' => '⁵', '6' => '⁶', '7' => '⁷', '8' => '⁸', '9' => '⁹',
+        '+' => '⁺', '-' => '⁻', '=' => '⁼', '(' => '⁽', ')' => '⁾',
+        'n' => 'ⁿ', 'i' => 'ⁱ',
+        _ => return None,
+    })
+}
+
+fn sub_char(c: char) -> Option<char> {
+    Some(match c {
+        '0' => '₀', '1' => '₁', '2' => '₂', '3' => '₃', '4' => '₄',
+        '5' => '₅', '6' => '₆', '7' => '₇', '8' => '₈', '9' => '₉',
+        '+' => '₊', '-' => '₋', '=' => '₌', '(' => '₍', ')' => '₎',
+        'a' => 'ₐ', 'e' => 'ₑ', 'o' => 'ₒ', 'x' => 'ₓ',
+        _ => return None,
+    })
+}
+
+fn math_to_text(expr: &str) -> String {
+    let mut out = String::new();
+    let mut rest = expr;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('\\') {
+            if let Some(c) = r.chars().next() {
+                if !c.is_ascii_alphabetic() {
+                    match c {
+                        '{' | '}' | '%' | '$' => out.push(c),
+                        ',' | ';' | ':' | ' ' => out.push(' '),
+                        '\\' => out.push(' '),
+                        _ => out.push(c),
+                    }
+                    rest = &r[c.len_utf8()..];
+                    continue;
+                }
+            }
+            let len = r.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(r.len());
+            let cmd = &r[..len];
+            rest = &r[len..];
+            match cmd {
+                "ge" | "geq" | "geqslant" => out.push('≥'),
+                "le" | "leq" | "leqslant" => out.push('≤'),
+                "ne" | "neq" => out.push('≠'),
+                "approx" => out.push('≈'),
+                "sim" => out.push('~'),
+                "equiv" => out.push('≡'),
+                "pm" => out.push('±'),
+                "mp" => out.push('∓'),
+                "times" => out.push('×'),
+                "cdot" => out.push('·'),
+                "div" => out.push('÷'),
+                "to" | "rightarrow" => out.push('→'),
+                "leftarrow" => out.push('←'),
+                "leftrightarrow" => out.push('↔'),
+                "Rightarrow" => out.push('⇒'),
+                "Leftarrow" => out.push('⇐'),
+                "Leftrightarrow" => out.push('⇔'),
+                "infty" => out.push('∞'),
+                "circ" | "degree" => out.push('°'),
+                "in" => out.push('∈'),
+                "notin" => out.push('∉'),
+                "subset" => out.push('⊂'),
+                "subseteq" => out.push('⊆'),
+                "cup" => out.push('∪'),
+                "cap" => out.push('∩'),
+                "forall" => out.push('∀'),
+                "exists" => out.push('∃'),
+                "nabla" => out.push('∇'),
+                "partial" => out.push('∂'),
+                "sum" => out.push('∑'),
+                "prod" => out.push('∏'),
+                "int" => out.push('∫'),
+                "ldots" | "cdots" | "dots" => out.push('…'),
+                "quad" | "qquad" => out.push(' '),
+                "alpha" => out.push('α'), "beta" => out.push('β'), "gamma" => out.push('γ'), "delta" => out.push('δ'),
+                "epsilon" | "varepsilon" => out.push('ε'), "zeta" => out.push('ζ'), "eta" => out.push('η'),
+                "theta" | "vartheta" => out.push('θ'), "iota" => out.push('ι'), "kappa" => out.push('κ'),
+                "lambda" => out.push('λ'), "mu" => out.push('μ'), "nu" => out.push('ν'), "xi" => out.push('ξ'),
+                "pi" => out.push('π'), "rho" => out.push('ρ'), "sigma" => out.push('σ'), "tau" => out.push('τ'),
+                "upsilon" => out.push('υ'), "phi" | "varphi" => out.push('φ'), "chi" => out.push('χ'),
+                "psi" => out.push('ψ'), "omega" => out.push('ω'),
+                "Gamma" => out.push('Γ'), "Delta" => out.push('Δ'), "Theta" => out.push('Θ'), "Lambda" => out.push('Λ'),
+                "Xi" => out.push('Ξ'), "Pi" => out.push('Π'), "Sigma" => out.push('Σ'), "Phi" => out.push('Φ'),
+                "Psi" => out.push('Ψ'), "Omega" => out.push('Ω'),
+                "frac" | "dfrac" | "tfrac" => {
+                    let (a, r1) = math_arg(rest);
+                    let (b, r2) = math_arg(r1);
+                    let (ta, tb) = (math_to_text(a), math_to_text(b));
+                    if ta.contains(' ') { out.push_str(&format!("({ta})")); } else { out.push_str(&ta); }
+                    out.push('/');
+                    if tb.contains(' ') { out.push_str(&format!("({tb})")); } else { out.push_str(&tb); }
+                    rest = r2;
+                }
+                "sqrt" => {
+                    let (x, r1) = math_arg(rest);
+                    let tx = math_to_text(x);
+                    out.push('√');
+                    if tx.chars().count() > 1 { out.push_str(&format!("({tx})")); } else { out.push_str(&tx); }
+                    rest = r1;
+                }
+                "text" | "mathrm" | "mathbf" | "mathit" | "mathsf" | "operatorname" => {
+                    let (x, r1) = math_arg(rest);
+                    out.push_str(&math_to_text(x));
+                    rest = r1;
+                }
+                "left" | "right" => {
+                    if let Some(r1) = rest.strip_prefix('.') { rest = r1; }
+                }
+                other => out.push_str(other),
+            }
+        } else if let Some(r) = rest.strip_prefix('^') {
+            let (arg, r1) = math_arg(r);
+            let t = math_to_text(arg);
+            if let Some(mapped) = t.chars().map(sup_char).collect::<Option<String>>() {
+                out.push_str(&mapped);
+            } else {
+                out.push('^');
+                out.push_str(&t);
+            }
+            rest = r1;
+        } else if let Some(r) = rest.strip_prefix('_') {
+            let (arg, r1) = math_arg(r);
+            let t = math_to_text(arg);
+            if let Some(mapped) = t.chars().map(sub_char).collect::<Option<String>>() {
+                out.push_str(&mapped);
+            } else {
+                out.push('_');
+                out.push_str(&t);
+            }
+            rest = r1;
+        } else if rest.starts_with(['{', '}']) {
+            rest = &rest[1..];
+        } else if let Some(c) = rest.chars().next() {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
 }
 
 fn link(s: &str) -> Option<(bool, &str, &str, &str)> {
@@ -601,5 +799,14 @@ mod tests {
     #[test]
     fn arabic_is_right_to_left() {
         assert!(r("مرحبا").contains("\\rtlpar"));
+    }
+    #[test]
+    fn latex_math_is_rendered_as_readable_unicode() {
+        assert_eq!(math_to_text(r"\ge"), "≥");
+        assert_eq!(math_to_text(r"\le"), "≤");
+        assert_eq!(math_to_text(r"\frac{a}{b} + x^2 \approx \sqrt{9}"), "a/b + x² ≈ √9");
+        let o = r(r"Vmax $\ge$4.0 m/s, $\le$10 mmHg, cost $10-$20, \(a \times b\).");
+        assert!(o.contains("\\u8805?4.0") && o.contains("\\u8804?10") && o.contains("$10-$20") && o.contains("\\u215?"));
+        assert!(!o.contains(r"\ge") && !o.contains(r"\le"));
     }
 }

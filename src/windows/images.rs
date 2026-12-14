@@ -296,6 +296,12 @@ fn resolve(url: &str) -> Option<String> {
     })
 }
 
+/// A picture GDI+ can show (JPEG, PNG, GIF, BMP or ICO), by its first bytes. A site that won't hand a picture over
+/// often sends a web page instead, and WebP or AVIF can't be shown: either way, Bing's JPEG copy is used.
+fn looks_like_picture(b: &[u8]) -> bool {
+    b.starts_with(&[0xFF, 0xD8]) || b.starts_with(b"\x89PNG") || b.starts_with(b"GIF8") || b.starts_with(b"BM") || b.starts_with(&[0, 0, 1, 0])
+}
+
 /// Starts downloading a web picture once. The result comes back to `main` as WM_IMAGE.
 fn start_fetch(main: HWND, id: usize) {
     let url = IMGS.with_borrow_mut(|v| {
@@ -307,7 +313,9 @@ fn start_fetch(main: HWND, id: usize) {
     let Some(url) = url else { return };
     let main = main as usize;
     std::thread::spawn(move || {
-        let got = resolve(&url).and_then(|u| super::http::fetch(&u, MAX_FETCH));
+        // A picture from an image search whose site refuses it: Bing's copy instead.
+        let got = resolve(&url).and_then(|u| super::http::fetch(&u, MAX_FETCH)).filter(|b| looks_like_picture(b))
+            .or_else(|| super::tools::copy_of(&url).and_then(|c| super::http::fetch(&c, MAX_FETCH)));
         unsafe { PostMessageW(main as HWND, WM_IMAGE, id, Box::into_raw(Box::new(got)) as isize); }
     });
 }

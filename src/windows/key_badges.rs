@@ -13,9 +13,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// One-shot timer on the main window that shows the labels once Ctrl has been held long enough.
 pub const TIMER: usize = 40;
-// Short enough to feel immediate; any other key pressed with Alt cancels the labels (see app::alt_hook),
-// so Alt shortcuts don't flash them.
-const DELAY_MS: u32 = 120;
+// Wait for a deliberate hold (half a second) so tapping Alt or quick Alt shortcuts don't flash the labels;
+// any other key pressed with Alt also cancels them (see app::alt_hook).
+const DELAY_MS: u32 = 500;
 
 thread_local! {
     static OVERLAY: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
@@ -33,6 +33,7 @@ pub fn alt(down: bool) {
         hide();
         return;
     }
+    if !app().cfg.key_tips { return; }
     // Auto-repeat sends more key-downs while Ctrl is held; only the first starts the delay.
     if HELD.replace(true) { return; }
     unsafe { SetTimer(app().hwnd, TIMER, DELAY_MS, None); }
@@ -42,7 +43,7 @@ pub fn alt(down: bool) {
 pub fn show() {
     let a = app();
     unsafe { KillTimer(a.hwnd, TIMER); }
-    if !HELD.get() { return; }
+    if !HELD.get() || !a.cfg.key_tips { return; }
     let mut wr: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetWindowRect(a.hwnd, &mut wr); }
     let mut badges = Vec::new();
