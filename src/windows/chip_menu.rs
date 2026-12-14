@@ -38,8 +38,8 @@ struct Menu {
     /// The plan usage block above Effort (empty when not shown), and the reading it was drawn from.
     usage: RECT,
     usage_seen: i64,
-    /// How many Muse models were listed when the menu opened, so an arriving catalog redraws it.
-    muse_seen: usize,
+    /// Model list generation when the menu opened, so any arriving background refresh reloads it live.
+    models_gen: u64,
 }
 
 /// The service whose plan usage the menu shows: the account in use, if it's a Claude or ChatGPT sign-in.
@@ -418,7 +418,8 @@ pub fn toggle() {
             RegisterClassW(&wc);
         });
         want_usage();
-        let mut m = Menu { hwnd: std::ptr::null_mut(), query: String::new(), sel: false, models: load_models(), makers: false, items: vec![], cursor: 0, top: 0, rects: vec![], search: std::mem::zeroed(), usage: std::mem::zeroed(), usage_seen: 0, muse_seen: super::cli::muse_models().len() };
+        { let p = a.cfg.active_profile(); if p.is_login() { super::updater::check_engine(&p.kind); } }
+        let mut m = Menu { hwnd: std::ptr::null_mut(), query: String::new(), sel: false, models: load_models(), makers: false, items: vec![], cursor: 0, top: 0, rects: vec![], search: std::mem::zeroed(), usage: std::mem::zeroed(), usage_seen: 0, models_gen: crate::core::models::generation() };
         m.refresh(true);
         let (w_, h_) = m.layout();
         let mut hr: RECT = std::mem::zeroed();
@@ -943,18 +944,24 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_TIMER => {
-            // A new usage reading redraws the menu; a Muse catalog that arrives late does too.
+            // A new usage reading or a background model-list refresh redraws the open menu live.
             let changed = MENU.with_borrow(|m| m.as_ref().is_some_and(|m| {
-                usage_mark() != m.usage_seen || super::cli::muse_models().len() != m.muse_seen
+                usage_mark() != m.usage_seen || crate::core::models::generation() != m.models_gen
             }));
             if changed {
+                let mut redraw_needed = false;
                 MENU.with_borrow_mut(|m| if let Some(m) = m.as_mut() {
+                    let usage_changed = usage_mark() != m.usage_seen;
                     m.usage_seen = usage_mark();
-                    m.muse_seen = super::cli::muse_models().len();
-                    m.models = load_models();
-                    m.refresh(false);
+                    m.models_gen = crate::core::models::generation();
+                    let next = load_models();
+                    if usage_changed || next != m.models {
+                        m.models = next;
+                        m.refresh(m.query.is_empty());
+                        redraw_needed = true;
+                    }
                 });
-                redraw();
+                if redraw_needed { redraw(); }
             }
             0
         }

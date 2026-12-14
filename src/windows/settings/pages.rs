@@ -14,7 +14,7 @@ pub(super) fn page_title(p: Page) -> &'static str {
         Page::Login("meta") => "Meta",
         Page::Login(_) => "ChatGPT",
         Page::Api => "API key",
-        Page::Models => "Models in the menu",
+        Page::Models(_) => "Models in the menu",
         Page::Startup => "Keys and startup",
         Page::Appearance => "Look and feel",
         Page::Keys => "All keyboard shortcuts",
@@ -290,6 +290,10 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
                 v.push(hint(&format!("Uses your {name} plan through the official {tool} app, which keeps your sign-in safe. The first time, it downloads once (about 330 MB of disk). It stays ready between messages; change that under Speed and memory use.")));
             }
             v.push(row(g(toggle_meta(Tog::Web).0), toggle_meta(Tog::Web).1, "", Kind::Toggle(Tog::Web)));
+            if let Some(p) = c.profiles.iter().find(|p| p.kind == k) {
+                let n = app::all_login_models(p).len();
+                if n > 0 { v.push(row(g("\u{E71D}"), "Models in the menu", &format!("{n} found. Choose which to show"), Kind::Nav(Page::Models(Some(k))))); }
+            }
             v
         }
         Page::Api => {
@@ -302,7 +306,7 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             v.push(row(g("\u{E74E}"), "Save and use this provider", "", Kind::Run(Run::ApiSave)));
             if let Some(p) = api_profiles().get(st.api_sel) {
                 let n = crate::core::models::load(&app().data, &p.id).len();
-                if n > 0 { v.push(row(g("\u{E71D}"), "Models in the menu", &format!("{n} found. Choose which to show"), Kind::Nav(Page::Models))); }
+                if n > 0 { v.push(row(g("\u{E71D}"), "Models in the menu", &format!("{n} found. Choose which to show"), Kind::Nav(Page::Models(None)))); }
             }
             if api_profiles().get(st.api_sel).is_some() { v.push(row(g("\u{E74D}"), "Remove this provider and its key", "", Kind::Run(Run::ApiRemove))); }
             v.push(hint("Pay your provider directly. No extra downloads and no background apps. Your key is kept in Windows Credential Manager; leave it blank to keep the one already saved. Ctrl+S saves."));
@@ -363,12 +367,13 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             v.push(hint("Changes apply to the next message: the model loads again with them. If it runs out of memory, try fewer GPU layers or a shorter context."));
             v
         }
-        Page::Models => {
-            let Some(p) = api_profiles().get(st.api_sel).cloned() else { return vec![hint("Save this provider first.")] };
-            let found = crate::core::models::load(&app().data, &p.id);
+        Page::Models(login) => {
+            let Some((_, found)) = models_for(st, login) else {
+                return vec![hint(if login.is_some() { "Sign in first." } else { "Save this provider first." })];
+            };
             let words: Vec<String> = q.to_lowercase().split_whitespace().map(String::from).collect();
             let order: Vec<usize> = (0..found.len()).filter(|&i| {
-                let hay = format!("{} {} {}", found[i].name, found[i].id, found[i].vendor).to_lowercase();
+                let hay = format!("{} {} {}", found[i].0, found[i].1, found[i].2).to_lowercase();
                 words.iter().all(|w| hay.contains(w.as_str()))
             }).collect();
             let mut v = vec![];
@@ -377,10 +382,10 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
                 v.push(row(g("\u{E711}"), "Hide every model", "Except the one in use", Kind::Run(Run::ModelsNone)));
             }
             for i in order {
-                v.push(row(g("\u{E950}"), &found[i].name, if found[i].name == found[i].id { "" } else { &found[i].id }, Kind::ModelShow(i)));
+                v.push(row(g("\u{E950}"), &found[i].0, if found[i].0 == found[i].1 { "" } else { &found[i].1 }, Kind::ModelShow(i)));
             }
             if v.iter().all(|r| !matches!(r.kind, Kind::ModelShow(_))) { v.push(row(g(""), "", "No model matches.", Kind::Hint)); }
-            v.push(hint("Only the models switched on appear in the model menu. Saving the provider again refreshes this list; your choices are kept."));
+            v.push(hint("Only the models switched on appear in the model menu. Refreshing the model list keeps your choices."));
             v
         }
         Page::Startup => {
@@ -627,7 +632,7 @@ pub(super) fn goto(st: &mut St, page: Page, sel_idx: usize) {
     st.scroll = 0;
     st.status.clear();
     // Coming back from the models list keeps whatever was typed and not yet saved.
-    if page == Page::Api && from != Page::Models { api_load(st); }
+    if page == Page::Api && !matches!(from, Page::Models(_)) { api_load(st); }
     // The Accounts page shows who is signed in: check again each time it opens (WM_SIGNINS redraws it).
     // The GPU list comes from the engine (a second or two), so it's fetched in the background the first time.
     if matches!(page, Page::Local | Page::LocalModel) {

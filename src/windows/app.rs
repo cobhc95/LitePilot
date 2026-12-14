@@ -1104,6 +1104,7 @@ pub(super) fn send_text(text: String) {
     let cancel = Arc::new(Cancel::default());
     a.cancel = Some(cancel.clone());
     let (hwnd, gen, p, cwd, search, data, chat) = (a.hwnd as usize, a.gen, a.cfg.active_profile().clone(), a.data.join("empty"), a.cfg.web_search, a.data.clone(), a.chat.to_string_lossy().into_owned());
+    if p.is_login() { super::updater::check_engine(&p.kind); }
     let mem_dir = mem_dir();
     std::thread::spawn(move || {
         // Read and decrypted per message, never kept: a few hundred bytes at most.
@@ -1673,6 +1674,16 @@ pub fn changed_profile() {
     update_header();
     preload_local();
     note(format!("Now using {}", profile_label(app().cfg.active_profile())));
+    let p = app().cfg.active_profile();
+    if p.is_login() { super::updater::check_engine(&p.kind); }
+}
+
+/// Called on the UI thread after an engine update finishes and its model list has been refreshed.
+pub fn on_engine_updated(kind: &str, label: &str) {
+    update_header();
+    let ver = cli::engine_version(kind).unwrap_or_default();
+    let suffix = if ver.is_empty() { String::new() } else { format!(" to {ver}") };
+    note(format!("{label} updated{suffix}."));
 }
 
 /// A local model was picked: load it now, with the bar in the chip showing how far along it is.
@@ -1687,27 +1698,37 @@ pub fn preload_local() {
 /// Keeps the chip redrawing while a local model loads (also when a message started the load).
 pub fn watch_loading() { unsafe { SetTimer(app().hwnd, ID_LOADBAR, 150, None); } }
 
-pub fn model_list(p: &Profile) -> Vec<(String, String)> {
+/// All models a login account offers (without "Default" and before hiding any in Settings).
+pub fn all_login_models(p: &Profile) -> Vec<(String, String)> {
     if p.kind == "claude" {
-        [("Default", ""), ("Opus", "opus"), ("Sonnet", "sonnet"), ("Haiku", "haiku")].iter().map(|m| (m.0.to_string(), m.1.to_string())).collect()
+        [("Opus", "opus"), ("Sonnet", "sonnet"), ("Haiku", "haiku")].iter().map(|m| (m.0.to_string(), m.1.to_string())).collect()
     } else if p.kind == "gemini" {
-        // Whatever `agy models` reports, one entry per model (its effort levels are in the Effort row); the one in use stays listed.
         cli::refresh_gemini_models();
         let mut v: Vec<(String, String)> = cli::gemini_groups().into_iter().map(|g| (g.name, g.key)).collect();
         if !p.model.is_empty() && !v.iter().any(|m| m.1 == p.model) { v.insert(0, (p.model.clone(), p.model.clone())); }
-        std::iter::once(("Default".to_string(), String::new())).chain(v).collect()
+        v
     } else if p.kind == "meta" {
-        // What the signed-in account offers (`muse serve model/list`, cached); the one in use stays listed.
         cli::refresh_muse_models();
         let mut v: Vec<(String, String)> = cli::muse_models().into_iter().map(|id| (cli::muse_label(&id), id)).collect();
         if !p.model.is_empty() && !v.iter().any(|m| m.1 == p.model) { v.insert(0, (cli::muse_label(&p.model), p.model.clone())); }
-        std::iter::once(("Default".to_string(), String::new())).chain(v).collect()
-    } else if !p.is_login() {
-        // API accounts: the models the provider listed for this key (see core::models), with the current one kept even if unlisted.
-        api_models(p).into_iter().map(|m| (m.name, m.id)).collect()
+        v
     } else {
-        std::iter::once(("Default".to_string(), String::new())).chain(cli::codex_models().into_iter().map(|m| (m.clone(), m))).collect()
+        cli::refresh_codex_models();
+        let mut v: Vec<(String, String)> = cli::codex_models().into_iter().map(|m| (m.clone(), m)).collect();
+        if !p.model.is_empty() && !v.iter().any(|m| m.1 == p.model) { v.insert(0, (p.model.clone(), p.model.clone())); }
+        v
     }
+}
+
+pub fn model_list(p: &Profile) -> Vec<(String, String)> {
+    if !p.is_login() {
+        // API accounts: the models the provider listed for this key (see core::models), with the current one kept even if unlisted.
+        return api_models(p).into_iter().map(|m| (m.name, m.id)).collect();
+    }
+    let hide = crate::core::models::hidden(&app().data, &p.id);
+    std::iter::once(("Default".to_string(), String::new()))
+        .chain(all_login_models(p).into_iter().filter(|(_, id)| *id == p.model || !hide.contains(id)))
+        .collect()
 }
 
 /// An API account's models that show in the menus: the ones the provider listed minus the ones the user hid,

@@ -35,7 +35,7 @@ fn in_search(h: HWND, x: i32, y: i32) -> bool {
 }
 
 /// Pages with a search box above their rows.
-fn has_search(p: Page) -> bool { matches!(p, Page::Home | Page::Keys | Page::ManageMem | Page::Models) }
+fn has_search(p: Page) -> bool { matches!(p, Page::Home | Page::Keys | Page::ManageMem | Page::Models(_)) }
 const CLASS: &str = "LitePilotSettings";
 thread_local! { static SYNC_SEEN: Cell<u64> = const { Cell::new(0) }; }
 
@@ -56,7 +56,7 @@ const LIMIT_STEPS: [u32; 8] = [50, 100, 200, 500, 1000, 2000, 5000, 10000];
 const CLOSE_STEPS: [u32; 14] = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Home, Subs, Local, LocalModel, Login(&'static str), Api, Models, Startup, Appearance, Keys, Memory, ChatMem, ManageMem, Tidy, ImpExp, Limits, Sync, Data, Files, Backup }
+enum Page { Home, Subs, Local, LocalModel, Login(&'static str), Api, Models(Option<&'static str>), Startup, Appearance, Keys, Memory, ChatMem, ManageMem, Tidy, ImpExp, Limits, Sync, Data, Files, Backup }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Icon { G(&'static str), Chatgpt, Claude, Gemini, Meta, Deepseek }
@@ -104,7 +104,7 @@ fn mem_help(st: &St) -> String {
         Some(Kind::Nav(Page::Subs)) => "Sign in to ChatGPT, Claude, Gemini, or Meta with your plan or account, or add an API key.".into(),
         Some(Kind::Nav(Page::Limits)) => "The most facts kept, and whether every account shares one list.".into(),
         Some(Kind::Nav(Page::ManageMem)) => "See what is remembered, search it, delete one, or clear everything.".into(),
-        Some(Kind::Nav(Page::Models)) => "Choose which of this provider's models appear in the model menu, so the list stays short.".into(),
+        Some(Kind::Nav(Page::Models(_))) => "Choose which of this provider's models appear in the model menu, so the list stays short.".into(),
         Some(Kind::ModelShow(_)) => "Space or Enter shows or hides this model in the model menu.".into(),
         Some(Kind::MemItem(_)) => "Press Delete to remove the highlighted fact.".into(),
         Some(Kind::Run(Run::MemClear | Run::EngineClear | Run::GRemove)) => "Asks twice: press Enter again to confirm.".into(),

@@ -279,8 +279,8 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
         }
         Run::ApiSave => api_save(h, st),
         Run::ModelsAll | Run::ModelsNone => {
-            if let Some(p) = api_profiles().get(st.api_sel) {
-                let all: Vec<String> = if r == Run::ModelsNone { crate::core::models::load(&app().data, &p.id).into_iter().map(|m| m.id).filter(|id| *id != p.model).collect() } else { vec![] };
+            if let Some((p, ids)) = models_target(st) {
+                let all: Vec<String> = if r == Run::ModelsNone { ids.into_iter().filter(|id| *id != p.model).collect() } else { vec![] };
                 crate::core::models::set_hidden(&app().data, &p.id, &all);
             }
             rebuild(st);
@@ -509,7 +509,16 @@ pub(super) fn go_back(h: HWND, st: &mut St) {
     if st.page == Page::Home { unsafe { PostMessageW(h, WM_CLOSE, 0, 0); } return; }
     // Back lands on the item that was opened, one level up.
     let from = st.page;
-    let parent = if from == Page::LocalModel { Page::Local } else if from == Page::Local { Page::Subs } else if from == Page::Models { Page::Api } else if from == Page::Api { Page::Subs } else if from == Page::Keys { Page::Startup } else if matches!(from, Page::ChatMem | Page::Backup | Page::Sync | Page::Files) { Page::Data } else if matches!(from, Page::Login(_)) { Page::Subs } else if matches!(from, Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits) { Page::ChatMem } else { Page::Home };
+    let parent = match from {
+        Page::LocalModel => Page::Local,
+        Page::Local | Page::Api | Page::Login(_) => Page::Subs,
+        Page::Models(None) => Page::Api,
+        Page::Models(Some(k)) => Page::Login(k),
+        Page::Keys => Page::Startup,
+        Page::ChatMem | Page::Backup | Page::Sync | Page::Files => Page::Data,
+        Page::ManageMem | Page::Tidy | Page::ImpExp | Page::Limits => Page::ChatMem,
+        _ => Page::Home,
+    };
     if parent == Page::ChatMem { st.mem = memory_store::load(&app::mem_dir()); }
     let sel = rows_for(parent, st, "").iter().filter(|r| r.kind.selectable()).position(|r| matches!(r.kind, Kind::Nav(p) if p == from)).unwrap_or(0);
     goto(st, parent, sel);
@@ -525,18 +534,42 @@ pub(super) fn local_remove_dir(st: &mut St, i: usize) {
     rebuild(st);
 }
 
+/// The profile and `(name, id, vendor)` list for the open `Page::Models` view.
+pub(super) fn models_for(st: &St, login: Option<&'static str>) -> Option<(Profile, Vec<(String, String, String)>)> {
+    match login {
+        Some(k) => {
+            let p = app().cfg.profiles.iter().find(|p| p.kind == k)?.clone();
+            let list = app::all_login_models(&p).into_iter().map(|(name, id)| (name, id, String::new())).collect();
+            Some((p, list))
+        }
+        None => {
+            let p = api_profiles().get(st.api_sel)?.clone();
+            let list = crate::core::models::load(&app().data, &p.id).into_iter().map(|m| (m.name, m.id, m.vendor)).collect();
+            Some((p, list))
+        }
+    }
+}
+
+fn models_target(st: &St) -> Option<(Profile, Vec<String>)> {
+    let Page::Models(login) = st.page else { return None };
+    let (p, list) = models_for(st, login)?;
+    Some((p, list.into_iter().map(|(_, id, _)| id).collect()))
+}
+
 /// Whether the model at `i` in this account's list shows in the model menu.
 pub(super) fn model_shown(st: &St, i: usize) -> bool {
-    let Some(p) = api_profiles().get(st.api_sel).cloned() else { return true };
-    let found = crate::core::models::load(&app().data, &p.id);
-    found.get(i).is_none_or(|m| !crate::core::models::hidden(&app().data, &p.id).contains(&m.id))
+    let Some((p, ids)) = models_target(st) else { return true };
+    ids.get(i).is_none_or(|id| !crate::core::models::hidden(&app().data, &p.id).contains(id))
+
+
 }
 
 pub(super) fn toggle_model(st: &mut St, i: usize) {
-    let Some(p) = api_profiles().get(st.api_sel).cloned() else { return };
-    let Some(m) = crate::core::models::load(&app().data, &p.id).into_iter().nth(i) else { return };
+    let Some((p, ids)) = models_target(st) else { return };
+    let Some(id) = ids.into_iter().nth(i) else { return };
+
     let mut hide = crate::core::models::hidden(&app().data, &p.id);
-    if let Some(k) = hide.iter().position(|x| *x == m.id) { hide.remove(k); } else { hide.push(m.id); }
+    if let Some(k) = hide.iter().position(|x| *x == id) { hide.remove(k); } else { hide.push(id); }
     crate::core::models::set_hidden(&app().data, &p.id, &hide);
     rebuild(st);
 }

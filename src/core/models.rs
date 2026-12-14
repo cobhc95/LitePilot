@@ -117,12 +117,20 @@ fn path(dir: &Path, account: &str) -> PathBuf { dir.join(format!("models-{}.json
 
 fn hidden_path(dir: &Path, account: &str) -> PathBuf { dir.join(format!("models-hidden-{}.json", clean(account))) }
 
+static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Incremented whenever any provider's saved/cached model list is updated, so an open model menu can reload live.
+pub fn generation() -> u64 { GEN.load(std::sync::atomic::Ordering::Relaxed) }
+
+pub fn bump_generation() { GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+
 pub fn save(dir: &Path, account: &str, list: &[Found]) {
     let v: Vec<Value> = list.iter().map(|m| json!({
         "id": m.id, "name": m.name, "vendor": m.vendor, "efforts": m.efforts, "base": m.base,
         "fmt": match m.format { ApiFormat::Anthropic => "anthropic", ApiFormat::Responses => "responses", ApiFormat::OpenAi => "openai" },
     })).collect();
     let _ = std::fs::write(path(dir, account), Value::Array(v).to_string());
+    bump_generation();
 }
 
 pub fn load(dir: &Path, account: &str) -> Vec<Found> {
@@ -151,12 +159,12 @@ pub fn set_hidden(dir: &Path, account: &str, ids: &[String]) {
     let _ = std::fs::write(hidden_path(dir, account), json!(ids).to_string());
 }
 
-/// True when the saved list is missing or older than ten minutes.
+/// True when the saved list is missing or older than four hours.
 pub fn stale(dir: &Path, account: &str) -> bool {
     // A list saved by an older version (no makers or efforts in it) is refreshed too.
     let old_format = std::fs::read_to_string(path(dir, account)).is_ok_and(|s| s.len() > 2 && !s.contains("\"vendor\""));
     old_format || std::fs::metadata(path(dir, account)).and_then(|m| m.modified()).ok()
-        .and_then(|t| t.elapsed().ok()).is_none_or(|e| e.as_secs() > 600)
+        .and_then(|t| t.elapsed().ok()).is_none_or(|e| e.as_secs() > 4 * 3600)
 }
 
 /// The format and base URL a chat with `model` should use: the provider's own answer if it listed that model,

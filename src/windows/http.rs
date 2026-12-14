@@ -75,8 +75,13 @@ fn parse_url(u: &str) -> Option<Url> {
     (!host.is_empty()).then(|| Url { secure, host: host.into(), port, path: path.into() })
 }
 
-/// Downloads a picture: HTTPS only, at most `max` bytes, short timeouts. None on any failure.
+/// Downloads a picture or release asset: HTTPS only, at most `max` bytes, short timeouts. None on any failure.
 pub fn fetch(url: &str, max: usize) -> Option<Vec<u8>> {
+    fetch_progress(url, max, |_, _| {})
+}
+
+/// Like `fetch`, calling `on_progress(downloaded, total)` as bytes arrive (`total` is 0 if unknown).
+pub fn fetch_progress(url: &str, max: usize, mut on_progress: impl FnMut(u64, u64)) -> Option<Vec<u8>> {
     let u = parse_url(url).filter(|u| u.secure)?;
     unsafe {
         let agent = w(&format!("LitePilot/{} (Windows desktop chat app; shows pictures in replies)", crate::core::VERSION));
@@ -95,6 +100,10 @@ pub fn fetch(url: &str, max: usize) -> Option<Vec<u8>> {
             let (mut status, mut sz) = (0u32, 4u32);
             WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut status as *mut _ as _, &mut sz, std::ptr::null_mut());
             ok = status == 200;
+            let (mut total, mut tsz) = (0u32, 4u32);
+            if WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut total as *mut _ as _, &mut tsz, std::ptr::null_mut()) == 0 {
+                total = 0;
+            }
             let mut buf = vec![0u8; 16384];
             while ok {
                 let mut n = 0u32;
@@ -102,6 +111,7 @@ pub fn fetch(url: &str, max: usize) -> Option<Vec<u8>> {
                 if n == 0 { break; }
                 out.extend_from_slice(&buf[..n as usize]);
                 if out.len() > max { ok = false; }
+                on_progress(out.len() as u64, total as u64);
             }
         }
         for h in [r, c, s] { if !h.is_null() { WinHttpCloseHandle(h); } }

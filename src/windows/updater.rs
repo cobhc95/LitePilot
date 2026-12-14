@@ -7,6 +7,7 @@ use super::install::install_dir;
 use super::util::*;
 use crate::core::config::Config;
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 use crate::core::update::{self, Download};
 use crate::core::VERSION;
 use std::cell::Cell;
@@ -47,15 +48,48 @@ pub fn eligible() -> bool {
     installed || exe_dir().join("LitePilot.portable").exists()
 }
 
+fn engine_offer_file(kind: &str) -> PathBuf { staging().join(format!("engine-{kind}-offer.txt")) }
+
+fn engine_supported(kind: &str) -> bool { matches!(kind, "codex" | "claude" | "gemini") }
+
+fn engine_label(kind: &str) -> &'static str {
+    match kind { "codex" => "ChatGPT (Codex)", "claude" => "Claude", "gemini" => "Gemini (Antigravity)", _ => "" }
+}
+
 /// Starts the background thread that checks once a day, when the setting is on.
 pub fn start() {
-    if !eligible() { return; }
-    let _ = std::fs::remove_file(old_exe(&exe_path())); // left behind by the last swap, if any
+    if eligible() {
+        let _ = std::fs::remove_file(old_exe(&exe_path())); // left behind by the last swap, if any
+        std::thread::spawn(|| {
+            std::thread::sleep(FIRST_CHECK);
+            loop {
+                if enabled() && now().saturating_sub(stamp("checked")) >= DAY { let _ = check(); }
+                std::thread::sleep(WAKE_EVERY);
+            }
+        });
+    }
     std::thread::spawn(|| {
         std::thread::sleep(FIRST_CHECK);
-        loop {
-            if enabled() && now().saturating_sub(stamp("checked")) >= DAY { let _ = check(); }
-            std::thread::sleep(WAKE_EVERY);
+        let cfg = Config::load(&data_dir().join("config.json"));
+        if cfg.check_updates { check_engine(&cfg.active_profile().kind); }
+    });
+}
+
+/// Checks for a newer version of `kind` in the background, at most once a day, when update checks are enabled.
+pub fn check_engine(kind: &str) {
+    if !engine_supported(kind) || !enabled() || super::cli::find(kind).is_none() { return; }
+    let checked = format!("engine-{kind}-checked");
+    if now().saturating_sub(stamp(&checked)) < DAY { return; }
+    set_stamp(&checked, now());
+    let kind = kind.to_string();
+    std::thread::spawn(move || {
+        let (Some(local), Some(remote)) = (super::cli::engine_version(&kind), super::cli::latest_engine_version(&kind)) else { return };
+        if update::is_newer(&remote, &local) {
+            let _ = std::fs::create_dir_all(staging());
+            let _ = std::fs::write(engine_offer_file(&kind), format!("{remote}\n{local}"));
+            super::app::update_tick_soon();
+        } else {
+            let _ = std::fs::remove_file(engine_offer_file(&kind));
         }
     });
 }
@@ -146,27 +180,191 @@ fn ask(tag: &str) -> Choice {
     }
 }
 
-/// UI thread, every minute while no reply is streaming. Applies a staged update, or asks about an offered one.
-/// Returns true when the settings changed and must be saved.
-pub fn on_tick(was_visible: bool, cfg: &mut Config) -> bool {
-    if ready_marker().exists() { apply(was_visible); return false; }
-    if !eligible() || ASKING.get() || !cfg.check_updates { return false; }
-    let Some(d) = offer() else { return false };
-    // An offer saved before this copy was updated can be older than this copy: drop it instead of asking.
-    if pending().is_none() { let _ = std::fs::remove_file(offer_file()); return false; }
-    if now().saturating_sub(stamp("asked")) < DAY { return false; }
-    set_stamp("asked", now());
+fn ask_engine(kind: &str, remote: &str, local: &str) -> Choice {
+    let title = w("LitePilot");
+    let label = engine_label(kind);
+    let main = w(&format!("Update {label} to {remote}?"));
+    let content = w(&format!(
+        "You have {local}.\n\nUpdate now: downloads and installs the latest {label} in the background.\nLater: ask again tomorrow.\nNever show again: stop checking for updates (turn it back on in Settings)."
+    ));
+    let labels = [w("Update now"), w("Later"), w("Never show again")];
+    let buttons: Vec<TASKDIALOG_BUTTON> = labels.iter().enumerate()
+        .map(|(i, t)| TASKDIALOG_BUTTON { nButtonID: 101 + i as i32, pszButtonText: t.as_ptr() })
+        .collect();
+    let mut cfg: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
+    cfg.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+    cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION;
+    cfg.pszWindowTitle = title.as_ptr();
+    cfg.pszMainInstruction = main.as_ptr();
+    cfg.pszContent = content.as_ptr();
+    cfg.cButtons = buttons.len() as u32;
+    cfg.pButtons = buttons.as_ptr();
+    cfg.nDefaultButton = 102;
+    let mut pressed: i32 = 0;
+    unsafe { TaskDialogIndirect(&cfg, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()); }
+    match pressed { 101 => Choice::Now, 103 => Choice::Never, _ => Choice::Later }
+}
+
+struct EngineProgress {
+    pct: Option<u32>,
+    status: String,
+    done: bool,
+    err: Option<String>,
+    marquee: bool,
+    closed_error: bool,
+}
+
+unsafe extern "system" fn progress_cb(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    _wp: usize,
+    _lp: isize,
+    data: isize,
+) -> windows_sys::core::HRESULT {
+    if msg == TDN_CREATED as u32 {
+        SendMessageW(hwnd, TDM_SET_MARQUEE_PROGRESS_BAR as u32, 1, 0);
+        SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_MARQUEE as u32, 1, 30);
+    } else if msg == TDN_TIMER as u32 && data != 0 {
+        let st = &*(data as *const std::sync::Mutex<EngineProgress>);
+        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+        if g.done {
+            if let Some(err) = g.err.clone() {
+                if !g.closed_error {
+                    g.closed_error = true;
+                    if g.marquee {
+                        g.marquee = false;
+                        SendMessageW(hwnd, TDM_SET_MARQUEE_PROGRESS_BAR as u32, 0, 0);
+                    }
+                    SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_POS as u32, 0, 0);
+                    let msg_w = w(&format!("Update failed: {err}"));
+                    SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT as u32, TDE_CONTENT as usize, msg_w.as_ptr() as isize);
+                }
+                return 0;
+            }
+            SendMessageW(hwnd, TDM_CLICK_BUTTON as u32, 2, 0); // IDCANCEL closes the dialog cleanly
+            return 0;
+        }
+        let text = w(&g.status);
+        SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT as u32, TDE_CONTENT as usize, text.as_ptr() as isize);
+        match g.pct {
+            Some(p) => {
+                if g.marquee {
+                    g.marquee = false;
+                    SendMessageW(hwnd, TDM_SET_MARQUEE_PROGRESS_BAR as u32, 0, 0);
+                }
+                SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_POS as u32, p as usize, 0);
+            }
+            None => {
+                if !g.marquee {
+                    g.marquee = true;
+                    SendMessageW(hwnd, TDM_SET_MARQUEE_PROGRESS_BAR as u32, 1, 0);
+                    SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_MARQUEE as u32, 1, 30);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn run_engine_update_with_progress(kind: &str, remote: &str) {
+    let label = engine_label(kind);
+    let state = std::sync::Arc::new(std::sync::Mutex::new(EngineProgress {
+        pct: None,
+        status: format!("Starting {label} update..."),
+        done: false,
+        err: None,
+        marquee: true,
+        closed_error: false,
+    }));
+    let worker_state = state.clone();
+    let kind_owned = kind.to_string();
+    std::thread::spawn(move || {
+        let res = super::cli::update_engine(&kind_owned, &|pct, status| {
+            let mut g = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+            g.pct = pct;
+            g.status = status.to_string();
+        });
+        let mut g = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+        g.done = true;
+        if let Err(e) = res { g.err = Some(e); }
+    });
+
+    let title = w("LitePilot");
+    let main = w(&format!("Updating {label} to {remote}"));
+    let content = w(&format!("Starting {label} update..."));
+    let mut cfg: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
+    cfg.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+    cfg.dwFlags = TDF_SHOW_PROGRESS_BAR | TDF_SHOW_MARQUEE_PROGRESS_BAR | TDF_CALLBACK_TIMER | TDF_ALLOW_DIALOG_CANCELLATION;
+    cfg.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+    cfg.pszWindowTitle = title.as_ptr();
+    cfg.pszMainInstruction = main.as_ptr();
+    cfg.pszContent = content.as_ptr();
+    cfg.pfCallback = Some(progress_cb);
+    cfg.lpCallbackData = std::sync::Arc::as_ptr(&state) as isize;
+    unsafe { TaskDialogIndirect(&cfg, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()); }
+
+    let (done, ok) = {
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        (g.done, g.err.is_none())
+    };
+    if done && ok {
+        super::app::on_engine_updated(kind, label);
+    }
+}
+
+fn on_engine_tick(cfg: &mut Config) -> bool {
+    let kind = cfg.active_profile().kind.clone();
+    if !engine_supported(&kind) || ASKING.get() || !cfg.check_updates { return false; }
+    let Ok(s) = std::fs::read_to_string(engine_offer_file(&kind)) else { return false };
+    let mut lines = s.lines();
+    let (Some(remote), Some(local)) = (lines.next().map(String::from), lines.next().map(String::from)) else { return false };
+    if super::cli::engine_version(&kind).is_some_and(|cur| !update::is_newer(&remote, &cur)) {
+        let _ = std::fs::remove_file(engine_offer_file(&kind));
+        return false;
+    }
+    let asked = format!("engine-{kind}-asked");
+    if now().saturating_sub(stamp(&asked)) < DAY { return false; }
+    set_stamp(&asked, now());
     ASKING.set(true);
-    let choice = ask(&d.tag);
+    let choice = ask_engine(&kind, &remote, &local);
     ASKING.set(false);
     match choice {
         Choice::Now => {
-            open_page();
+            let _ = std::fs::remove_file(engine_offer_file(&kind));
+            super::resident::reset();
+            super::resident::stop();
+            ASKING.set(true);
+            run_engine_update_with_progress(&kind, &remote);
+            ASKING.set(false);
             false
         }
         Choice::Later => false,
         Choice::Never => { cfg.check_updates = false; true }
     }
+}
+
+/// UI thread, every minute while no reply is streaming. Applies a staged update, or asks about an offered one.
+/// Returns true when the settings changed and must be saved.
+pub fn on_tick(was_visible: bool, cfg: &mut Config) -> bool {
+    if ready_marker().exists() { apply(was_visible); return false; }
+    if eligible() && !ASKING.get() && cfg.check_updates {
+        if let Some(d) = offer() {
+            // An offer saved before this copy was updated can be older than this copy: drop it instead of asking.
+            if pending().is_none() { let _ = std::fs::remove_file(offer_file()); return false; }
+            if now().saturating_sub(stamp("asked")) >= DAY {
+                set_stamp("asked", now());
+                ASKING.set(true);
+                let choice = ask(&d.tag);
+                ASKING.set(false);
+                return match choice {
+                    Choice::Now => { open_page(); false }
+                    Choice::Later => false,
+                    Choice::Never => { cfg.check_updates = false; true }
+                };
+            }
+        }
+    }
+    on_engine_tick(cfg)
 }
 
 /// UI thread. Moves this copy aside (Windows allows renaming a running exe), puts the staged one in its place,

@@ -360,7 +360,7 @@ pub(super) unsafe fn paint(h: HWND, dc: HDC, st: &mut St) {
         if st.query.is_empty() {
             if caret { text(dc, f.body, "\u{258F}", tr, a.theme.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE); }
             let tr = RECT { left: tr.left + s(6), ..tr };
-            text(dc, f.body, match st.page { Page::Home => "Search settings, e.g. memory", Page::ManageMem => "Search memories", Page::Models => "Search models or makers", _ => "Search actions and shortcuts" }, tr, a.theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            text(dc, f.body, match st.page { Page::Home => "Search settings, e.g. memory", Page::ManageMem => "Search memories", Page::Models(_) => "Search models or makers", _ => "Search actions and shortcuts" }, tr, a.theme.muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else if st.sel_all {
             let tw = text_w(dc, f.body, &st.query).min(tr.right - tr.left);
             round(dc, &RECT { left: tr.left - s(2), top: tr.top + s(5), right: tr.left + tw + s(2), bottom: tr.bottom - s(5) }, mix(a.theme.code, a.theme.accent, 55), None, s(4));

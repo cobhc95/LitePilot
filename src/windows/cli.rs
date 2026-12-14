@@ -115,11 +115,12 @@ pub fn muse_models() -> Vec<String> {
     g.clone()
 }
 
-/// Asks `muse serve model/list` in the background, at most once an hour (and once per launch), once signed in.
+/// Asks `muse serve model/list` in the background, at most once every 4 hours (and once per launch), once signed in.
 pub fn refresh_muse_models() {
     {
-        let at = MUSE_MODELS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600)) || !is_signed_in("meta") { return; }
+        let mut at = MUSE_MODELS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4 * 3600)) || !is_signed_in("meta") { return; }
+        *at = Some(std::time::Instant::now());
     }
     std::thread::spawn(|| {
         use std::io::{BufRead, BufReader, Write};
@@ -164,6 +165,7 @@ pub fn store_muse_models(list: Vec<String>) {
     let _ = std::fs::write(muse_dir().join("models.json"), serde_json::to_string(&list).unwrap_or_default());
     *MUSE_MODELS.lock().unwrap_or_else(|e| e.into_inner()) = list;
     *MUSE_MODELS_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    crate::core::models::bump_generation();
 }
 
 /// A command that runs the CLI `kind`. None when it isn't installed.
@@ -184,11 +186,11 @@ pub fn gemini_models() -> Vec<(String, String)> {
     g.clone()
 }
 
-/// Asks `agy models` for the list in the background, at most once an hour (and once per launch), once signed in.
+/// Asks `agy models` for the list in the background, at most once every 4 hours (and once per launch), once signed in.
 pub fn refresh_gemini_models() {
     {
         let mut at = GEMINI_MODELS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600)) || !is_signed_in("gemini") { return; }
+        if at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4 * 3600)) || !is_signed_in("gemini") { return; }
         *at = Some(std::time::Instant::now());
     }
     std::thread::spawn(|| {
@@ -202,6 +204,7 @@ pub fn refresh_gemini_models() {
         let _ = std::fs::create_dir_all(agy_dir());
         let _ = std::fs::write(agy_dir().join("models.json"), serde_json::to_string(&list).unwrap_or_default());
         *GEMINI_MODELS.lock().unwrap_or_else(|e| e.into_inner()) = list;
+        crate::core::models::bump_generation();
     });
 }
 
@@ -301,11 +304,24 @@ fn install_codex() -> Result<PathBuf, String> {
 }
 
 fn install_codex_to(root: &std::path::Path) -> Result<PathBuf, String> {
-    use sha2::{Digest, Sha256};
-    use std::path::Component;
     let exe = root.join(r"bin\codex.exe");
     if exe.is_file() { return Ok(exe); }
     if root.exists() { return Err(format!("LitePilot's Codex folder already exists but is incomplete: {}. It was not changed.", root.display())); }
+    let parent = root.parent().ok_or("Invalid Codex install folder.")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("Could not create the Codex install folder: {e}"))?;
+    let stage = parent.join(format!("Codex-install-{}", std::process::id()));
+    unpack_codex_to(&stage, &|_, _| {})?;
+    if let Err(e) = std::fs::rename(&stage, root) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(format!("Could not finish installing Codex: {e}"));
+    }
+    Ok(exe)
+}
+
+fn unpack_codex_to(stage: &std::path::Path, on_progress: &dyn Fn(Option<u32>, &str)) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::path::Component;
+    on_progress(None, "Checking latest Codex package...");
     let target = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
     let asset = format!("codex-package-{target}-pc-windows-msvc.tar.gz");
     let metadata = super::http::fetch("https://releases.openai.com/codex/channels/latest", 4 * 1024 * 1024)
@@ -317,12 +333,19 @@ fn install_codex_to(root: &std::path::Path) -> Result<PathBuf, String> {
         .ok_or("Invalid Codex package URL.")?;
     let expected = item["digest"].as_str().and_then(|s| s.strip_prefix("sha256:"))
         .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())).ok_or("Missing Codex package checksum.")?;
-    let bytes = super::http::fetch(url, 384 * 1024 * 1024).ok_or("Could not download the Codex package.")?;
+    on_progress(Some(0), "Downloading Codex...");
+    let bytes = super::http::fetch_progress(url, 384 * 1024 * 1024, |got, total| {
+        if total > 0 {
+            let pct = ((got.saturating_mul(100)) / total).min(100) as u32;
+            let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+            on_progress(Some(pct), &format!("Downloading Codex... {pct}% ({:.1} / {:.1} MB)", mb(got), mb(total)));
+        } else {
+            on_progress(None, &format!("Downloading Codex... {:.1} MB", got as f64 / (1024.0 * 1024.0)));
+        }
+    }).ok_or("Could not download the Codex package.")?;
+    on_progress(None, "Verifying and unpacking Codex...");
     let actual = format!("{:x}", Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(expected) { return Err("The Codex package checksum did not match. Nothing was installed.".into()); }
-    let parent = root.parent().ok_or("Invalid Codex install folder.")?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("Could not create the Codex install folder: {e}"))?;
-    let stage = parent.join(format!("Codex-install-{}", std::process::id()));
     std::fs::create_dir(&stage).map_err(|e| format!("Could not create temporary Codex folder {}: {e}", stage.display()))?;
     let result = (|| -> Result<(), String> {
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
@@ -340,32 +363,167 @@ fn install_codex_to(root: &std::path::Path) -> Result<PathBuf, String> {
         let status = hidden(staged_exe.to_str().ok_or("Invalid Codex executable path.")?).arg("--version").status()
             .map_err(|e| format!("Could not start the downloaded Codex: {e}"))?;
         if !status.success() { return Err("The downloaded Codex did not pass its startup check.".into()); }
-        std::fs::rename(&stage, root).map_err(|e| format!("Could not finish installing Codex: {e}"))?;
         Ok(())
     })();
     if result.is_err() { let _ = std::fs::remove_dir_all(&stage); }
-    result.map(|_| exe)
+    result
 }
 
-/// ChatGPT models the installed Codex knows about, from its own cache. Empty if there's none yet.
+/// First `d.d.d...` version token in a CLI's `--version` output.
+pub fn parse_version(s: &str) -> Option<String> {
+    s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .find(|t| t.contains('.') && t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(String::from)
+}
+
+/// Installed version of a login engine (`codex`, `claude`, `gemini`), or None if not installed/unreadable.
+pub fn engine_version(kind: &str) -> Option<String> {
+    if kind == "codex" && !litepilot_codex_dir().join(r"bin\codex.exe").is_file() { return None; }
+    let mut c = command(kind)?;
+    let o = c.arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    parse_version(&String::from_utf8_lossy(&o.stdout))
+}
+
+/// Latest published version of a login engine (`codex`, `claude`, `gemini`).
+pub fn latest_engine_version(kind: &str) -> Option<String> {
+    match kind {
+        "codex" => {
+            let b = super::http::fetch("https://releases.openai.com/codex/channels/latest", 4 * 1024 * 1024)?;
+            let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+            v["tag_name"].as_str().map(|t| t.trim_start_matches("rust-v").trim_start_matches('v').to_string())
+        }
+        "claude" => {
+            let b = super::http::fetch("https://downloads.claude.ai/claude-code-releases/latest", 1024)?;
+            parse_version(&String::from_utf8_lossy(&b))
+        }
+        "gemini" => {
+            let plat = if cfg!(target_arch = "aarch64") { "win32-arm64" } else { "win32-x64" };
+            let url = format!("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{plat}.json");
+            let b = super::http::fetch(&url, 1024 * 1024)?;
+            let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+            v["version"].as_str().map(String::from)
+        }
+        _ => None,
+    }
+}
+
+/// Updates an installed login engine and refreshes its model list. Caller should stop `resident` first.
+pub fn update_engine(kind: &str, on_progress: &dyn Fn(Option<u32>, &str)) -> Result<(), String> {
+    match kind {
+        "codex" => {
+            let root = litepilot_codex_dir();
+            let parent = root.parent().ok_or("Invalid Codex install folder.")?;
+            let stage = parent.join(format!("Codex-update-{}", std::process::id()));
+            let old = parent.join(format!("Codex-old-{}", std::process::id()));
+            unpack_codex_to(&stage, on_progress)?;
+            on_progress(None, "Installing new Codex version...");
+            let _ = std::fs::remove_dir_all(&old);
+            if root.exists() {
+                if let Err(e) = std::fs::rename(&root, &old) {
+                    let _ = std::fs::remove_dir_all(&stage);
+                    return Err(format!("Could not replace the running Codex folder: {e}"));
+                }
+            }
+            if let Err(e) = std::fs::rename(&stage, &root) {
+                let _ = std::fs::rename(&old, &root);
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(format!("Could not finish updating Codex: {e}"));
+            }
+            let _ = std::fs::remove_dir_all(&old);
+            on_progress(None, "Refreshing available ChatGPT models...");
+            *CODEX_MODELS_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            CODEX_MODELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let _ = fetch_codex(false, true);
+            Ok(())
+        }
+        "claude" => {
+            on_progress(None, "Downloading and installing Claude update...");
+            let mut c = command("claude").ok_or("Claude CLI not found.")?;
+            let st = c.arg("update").stdin(std::process::Stdio::null()).status().map_err(|e| format!("Could not run claude update: {e}"))?;
+            if st.success() { Ok(()) } else { Err("Claude update did not succeed.".into()) }
+        }
+        "gemini" => {
+            on_progress(None, "Downloading and installing Gemini (Antigravity)...");
+            install_agy()?;
+            on_progress(None, "Refreshing available Gemini models...");
+            *GEMINI_MODELS_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(mut c) = command("gemini") {
+                if let Ok(o) = c.arg("models").output() {
+                    let list: Vec<(String, String)> = String::from_utf8_lossy(&o.stdout).lines()
+                        .filter_map(|l| l.split_once('\t')).map(|(i, n)| (i.trim().to_string(), n.trim().to_string()))
+                        .filter(|(i, _)| !i.is_empty() && !i.contains(' ')).collect();
+                    if !list.is_empty() {
+                        let _ = std::fs::create_dir_all(agy_dir());
+                        let _ = std::fs::write(agy_dir().join("models.json"), serde_json::to_string(&list).unwrap_or_default());
+                        *GEMINI_MODELS.lock().unwrap_or_else(|e| e.into_inner()) = list;
+                        crate::core::models::bump_generation();
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err("Unsupported engine.".into()),
+    }
+}
+
+static CODEX_MODELS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static CODEX_MODELS_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static CODEX_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn codex_cache_file() -> PathBuf {
+    match std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        Some(h) => PathBuf::from(h).join("models_cache.json"),
+        None => env_path("USERPROFILE", r".codex\models_cache.json"),
+    }
+}
+
+fn filter_codex_slug(s: &str) -> bool { !s.contains("auto-review") && !s.contains("terra") }
+
+/// ChatGPT models the installed Codex knows about, from the live `model/list` or its local cache.
 pub fn codex_models() -> Vec<String> {
-    let path = env_path("USERPROFILE", r".codex\models_cache.json");
-    let Some(v) = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return vec![] };
+    let g = CODEX_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.is_empty() { return g.clone(); }
+    drop(g);
+    let Some(v) = std::fs::read_to_string(codex_cache_file()).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return vec![] };
     v["models"].as_array().map(|a| a.iter()
         .filter(|m| m["visibility"].as_str() != Some("hide"))
         .filter_map(|m| m["slug"].as_str())
         // Terra is listed by Codex but doesn't work, so it isn't offered.
-        .filter(|s| !s.contains("auto-review") && !s.contains("terra"))
+        .filter(|s| filter_codex_slug(s))
         .map(String::from).take(15).collect()).unwrap_or_default()
 }
 
+fn store_codex_models(list: Vec<String>) {
+    *CODEX_MODELS_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    if list.is_empty() { return; }
+    *CODEX_MODELS.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    crate::core::models::bump_generation();
+}
+
+fn codex_models_stale() -> bool {
+    let mut at = CODEX_MODELS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4 * 3600)) { return false; }
+    if at.is_none() {
+        let fresh = std::fs::metadata(codex_cache_file()).and_then(|m| m.modified()).ok()
+            .and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 4 * 3600);
+        if fresh { *at = Some(std::time::Instant::now()); return false; }
+    }
+    true
+}
+
+/// Refreshes ChatGPT's model list via `codex app-server` (`model/list`) in the background when the cache is over 4 hours old.
+pub fn refresh_codex_models() {
+    if !codex_models_stale() || find("codex").is_none() || !codex_auth_file().is_file() { return; }
+    if CODEX_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    std::thread::spawn(|| { fetch_codex(false, true); CODEX_BUSY.store(false, std::sync::atomic::Ordering::SeqCst); });
+}
+
 /// Asks Codex for the ChatGPT plan's usage in the background (a short-lived `codex app-server`), unless a check
-/// is already running. The answer lands in core::usage; the model menu picks it up while it is open.
+/// is already running. Also refreshes the model list if stale. The answer lands in core::usage; the model menu picks it up.
 pub fn refresh_codex_usage() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::SeqCst) { return; }
-    std::thread::spawn(|| { fetch_codex_usage(); BUSY.store(false, Ordering::SeqCst); });
+    if CODEX_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    let want_models = codex_models_stale();
+    std::thread::spawn(move || { fetch_codex(true, want_models); CODEX_BUSY.store(false, std::sync::atomic::Ordering::SeqCst); });
 }
 
 /// Gemini's plan usage, the same way: `agy -p /usage` prints the 5-hour and weekly limits left per model group.
@@ -386,7 +544,7 @@ pub fn refresh_agy_usage() {
     });
 }
 
-fn fetch_codex_usage() -> Option<()> {
+fn fetch_codex(want_usage: bool, want_models: bool) -> Option<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     let exe = find("codex")?;
@@ -397,20 +555,38 @@ fn fetch_codex_usage() -> Option<()> {
     // Lines arrive on their own thread, so a server that never answers can't hold this one up.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || { for l in out.lines().map_while(Result::ok) { if tx.send(l).is_err() { break; } } });
-    let wait_for = |id: &str| {
+    let wait_for = |id: &str| -> Option<String> {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
             match rx.recv_timeout(left) {
-                Ok(l) => { crate::core::usage::observe(&l); if l.contains(id) { return true; } }
-                Err(_) => return false,
+                Ok(l) => { crate::core::usage::observe(&l); if l.contains(id) { return Some(l); } }
+                Err(_) => return None,
             }
         }
-        false
+        None
     };
-    let ok = stdin.write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"LitePilot\",\"version\":\"1\"}}}\n").is_ok()
-        && wait_for("\"id\":1")
-        && stdin.write_all(b"{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n").is_ok()
-        && wait_for("\"id\":2");
+    let mut ok = stdin.write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"LitePilot\",\"version\":\"1\"}}}\n").is_ok()
+        && wait_for("\"id\":1").is_some()
+        && stdin.write_all(b"{\"method\":\"initialized\"}\n").is_ok();
+    if ok && want_usage {
+        ok = stdin.write_all(b"{\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n").is_ok()
+            && wait_for("\"id\":2").is_some();
+    }
+    if ok && want_models {
+        ok = stdin.write_all(b"{\"id\":3,\"method\":\"model/list\",\"params\":{}}\n").is_ok();
+        if ok {
+            if let Some(line) = wait_for("\"id\":3") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let list: Vec<String> = v["result"]["data"].as_array().map(|a| a.iter()
+                        .filter(|m| m["hidden"].as_bool() != Some(true))
+                        .filter_map(|m| m["id"].as_str().or_else(|| m["model"].as_str()))
+                        .filter(|s| filter_codex_slug(s))
+                        .map(String::from).take(15).collect()).unwrap_or_default();
+                    store_codex_models(list);
+                }
+            } else { ok = false; }
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
     ok.then_some(())
