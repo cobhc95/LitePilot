@@ -35,8 +35,7 @@ pub fn pick_engine(json: &str, vulkan: bool) -> Option<Engine> {
 #[derive(Debug, PartialEq, Clone)]
 pub struct Gguf { pub id: String, pub name: String, pub path: PathBuf }
 
-/// Folders that hold GGUF models: LitePilot's own, the ones the user added, LM Studio's downloads folder (as its settings name it, else its
-/// default), and the older LM Studio default.
+/// Folders that hold GGUF models, with existing roots first to preserve saved model IDs.
 pub fn model_roots(home: &Path, data: &Path) -> Vec<PathBuf> {
     let mut v = vec![data.join("models")];
     v.extend(Settings::load(data).dirs.into_iter().map(PathBuf::from));
@@ -45,7 +44,25 @@ pub fn model_roots(home: &Path, data: &Path) -> Vec<PathBuf> {
         .and_then(|v| v["downloadsFolder"].as_str().map(PathBuf::from));
     v.push(lms.unwrap_or_else(|| home.join(".lmstudio").join("models")));
     v.push(home.join(".cache").join("lm-studio").join("models"));
-    v.dedup();
+    v.push(home.join(".lmstudio").join("models"));
+    v.push(home.join(".cache").join("huggingface").join("hub"));
+    v.push(home.join(".unsloth").join("studio").join("cache").join("huggingface").join("hub"));
+    v.push(home.join(".unsloth").join("studio").join("exports"));
+
+    let env_path = |name| std::env::var_os(name).filter(|p| !p.is_empty()).map(PathBuf::from);
+    v.extend(env_path("HF_HUB_CACHE"));
+    v.extend(env_path("HUGGINGFACE_HUB_CACHE"));
+    v.extend(env_path("HF_HOME").map(|p| p.join("hub")));
+    v.extend(env_path("XDG_CACHE_HOME").map(|p| p.join("huggingface").join("hub")));
+    v.extend(env_path("LLAMA_CACHE"));
+    v.extend(env_path("LOCALAPPDATA").map(|p| p.join("llama.cpp")));
+    if let Some(roaming) = env_path("APPDATA") {
+        let jan = roaming.join("Jan").join("data");
+        v.push(jan.join("llamacpp").join("models"));
+        v.push(jan.join("models"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|p| seen.insert(p.clone()));
     v
 }
 
@@ -61,9 +78,9 @@ pub fn find(roots: &[PathBuf]) -> Vec<Gguf> {
                 let p = e.path();
                 if p.is_dir() { if depth < 4 { stack.push((p, depth + 1)); } continue; }
                 let Some(file) = p.file_name().and_then(|f| f.to_str()) else { continue };
-                if !is_main_gguf(file) { continue; }
+                if !is_main_gguf(file) || !p.is_file() { continue; }
                 let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                if !out.iter().any(|g| g.id == rel) { out.push(Gguf { id: rel, name: short_name(file), path: p }); }
+                if !out.iter().any(|g| g.id == rel || g.path == p) { out.push(Gguf { id: rel, name: short_name(file), path: p }); }
             }
         }
     }
@@ -98,7 +115,7 @@ fn packing(t: &str) -> bool {
 
 fn is_main_gguf(file: &str) -> bool {
     let l = file.to_ascii_lowercase();
-    if !l.ends_with(".gguf") || l.starts_with("mmproj") || l.contains("embed") { return false; }
+    if !l.ends_with(".gguf") || l.contains("embed") || ["mmproj", "imatrix", "dflash-", "dspark-", "ggml-vocab-"].iter().any(|p| l.starts_with(p)) { return false; }
     // "x-00002-of-00003.gguf": only part 1 is listed.
     match split_part(&l) { Some(n) => n == 1, None => true }
 }
@@ -258,6 +275,8 @@ Available devices:
         assert!(is_main_gguf("Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"));
         assert!(!is_main_gguf("Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"));
         assert!(!is_main_gguf("mmproj-F32.gguf"));
+        assert!(!is_main_gguf("dflash-Muse-Glimmer-Q4_K_M.gguf"));
+        assert!(!is_main_gguf("imatrix_unsloth.gguf"));
         assert!(!is_main_gguf("nomic-embed-text-v1.5.Q8_0.gguf"));
         assert!(!is_main_gguf("readme.md"));
         assert_eq!(file_stem_name("Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"), "Qwen4-35B-A3B-UD-Q4_K_S");
@@ -281,6 +300,21 @@ Available devices:
         let names: Vec<String> = find(&[d.clone()]).into_iter().map(|g| g.name).collect();
         assert_eq!(names, ["a-Q4", "a-Q8_0", "B"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn discovers_gguf_in_the_default_huggingface_cache() {
+        let home = std::env::temp_dir().join(format!("lp-hf-{}", std::process::id()));
+        let cache = home.join(".cache").join("huggingface").join("hub");
+        let snapshot = cache.join("models--unsloth--Example-GGUF").join("snapshots").join("revision").join("Q4_K_M");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("Example-Q4_K_M.gguf"), b"x").unwrap();
+        std::fs::write(snapshot.join("dflash-Example-Q4_K_M.gguf"), b"x").unwrap();
+        let roots = model_roots(&home, &home.join("litepilot"));
+        let found = find(&roots.into_iter().filter(|p| p.starts_with(&home)).collect::<Vec<_>>());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, snapshot.join("Example-Q4_K_M.gguf"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

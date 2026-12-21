@@ -25,8 +25,7 @@ struct Menu {
     hwnd: HWND,
     query: String,
     sel: bool,
-    /// (label, slug, hint, account id), best first: the current account's models, then other accounts'
-    /// (those only show while you type).
+    /// Current account's models first, then on-device models and matches from other accounts.
     models: Vec<Row>,
     /// True when the account in use has models from two or more makers: they get headings.
     makers: bool,
@@ -213,7 +212,7 @@ fn load_models() -> Vec<Row> {
     // API accounts list what their key can use (found when the key was saved), but only the active one is shown.
     // Other logins' models show only while signed in.
     // Local models on this PC are always listed, whichever account is in use.
-    if let Some(lp) = super::local::profile(&a.cfg).cloned() { app::refresh_models_if_stale(&lp); }
+    if super::local::sync_profile(&mut a.cfg, &a.data) { app::save_config(); }
     let a = app();
     for p in a.cfg.profiles.iter().filter(|p| p.id == active || (p.is_login() && super::signin::usable(p)) || crate::core::local::is_builtin(&p.base_url)) {
         if !p.is_login() && !crate::core::local::is_builtin(&p.base_url) { app::refresh_models_if_stale(p); }
@@ -267,9 +266,8 @@ impl Menu {
         let (words, _) = parse(&self.query);
         let active = &app().cfg.active;
         self.models.iter().enumerate().filter(|(_, m)| {
-            // Other accounts' models show only while you type ("haiku" from the ChatGPT account). Models on this PC
-            // show only in the Local models account, never mixed into another account's list.
-            if m.3 != *active && (words.is_empty() || is_local(&m.3)) { return false; }
+            // Remote accounts beyond the active one show only while you type.
+            if m.3 != *active && words.is_empty() && !is_local(&m.3) { return false; }
             let hay = format!("{} {} {}", m.0, m.1, m.4).to_lowercase();
             words.iter().all(|w| hay.contains(w.as_str()))
         }).map(|(i, _)| i).collect()
