@@ -85,6 +85,14 @@ pub(super) unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: 
                 let p = a.cfg.active_profile();
                 let pct = crate::windows::local::loading(&p.model).map_or(u32::MAX, |v| v as u32);
                 if LAST.swap(pct, Ordering::Relaxed) != pct { InvalidateRect(a.header, std::ptr::null(), 0); }
+                if !now && crate::core::local::is_builtin(&p.base_url) {
+                    if a.streaming { return 0; }
+                    match crate::windows::local::gpu_warning(&p.model) {
+                        Err(()) => return 0,
+                        Ok(Some(warning)) => note(warning),
+                        Ok(None) => {}
+                    }
+                }
                 // The load may not have begun yet (the engine is starting): stop only after 3 s with nothing loading.
                 if now { IDLE.store(0, Ordering::Relaxed); } else if IDLE.fetch_add(1, Ordering::Relaxed) >= 20 { IDLE.store(0, Ordering::Relaxed); KillTimer(h, ID_LOADBAR); }
             }

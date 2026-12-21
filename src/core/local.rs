@@ -162,8 +162,30 @@ pub struct Opts {
     pub layers: i32,
     /// Flash attention: auto | on | off.
     pub flash: String,
+    /// Load a companion vision projector when one is available.
+    pub vision: bool,
+    pub reasoning: String,
+    pub backend: String,
+    pub dflash: bool,
 }
-impl Default for Opts { fn default() -> Self { Opts { device: "auto".into(), ctx: 16384, layers: -1, flash: "auto".into() } } }
+impl Default for Opts { fn default() -> Self { Opts { device: "auto".into(), ctx: 16384, layers: -1, flash: "auto".into(), vision: true, reasoning: String::new(), backend: "auto".into(), dflash: false } } }
+
+pub const BACKENDS: [&str; 5] = ["auto", "vulkan", "rocm", "cuda", "cpu"];
+
+pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+pub fn glimmer(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("muse-glimmer")
+}
+
+impl Opts {
+    pub fn for_model(id: &str) -> Self {
+        if glimmer(id) {
+            return Self { ctx: 4096, flash: "on".into(), vision: false, reasoning: "low".into(), ..Self::default() };
+        }
+        Self::default()
+    }
+}
 
 pub const CTX_STEPS: [u32; 7] = [4096, 8192, 16384, 32768, 65536, 131072, 262144];
 pub const LAYER_STEPS: [i32; 9] = [-1, 80, 64, 48, 32, 24, 16, 8, 0];
@@ -176,25 +198,37 @@ pub struct Settings { pub dirs: Vec<String>, pub models: Vec<(String, Opts)> }
 impl Settings {
     pub fn load(data: &Path) -> Settings {
         let Some(v) = std::fs::read_to_string(data.join("local.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return Settings::default() };
-        let d = Opts::default();
         Settings {
             dirs: v["dirs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-            models: v["models"].as_object().map(|o| o.iter().map(|(k, m)| (k.clone(), Opts {
+            models: v["models"].as_object().map(|o| o.iter().map(|(k, m)| {
+                let d = Opts::for_model(k);
+                let mut opts = Opts {
                 device: m["device"].as_str().unwrap_or(&d.device).into(),
                 ctx: m["ctx"].as_u64().map_or(d.ctx, |c| c.clamp(512, 1 << 20) as u32),
                 layers: m["layers"].as_i64().map_or(d.layers, |l| l.clamp(-1, 999) as i32),
                 flash: m["flash"].as_str().filter(|f| FLASH.contains(f)).unwrap_or(&d.flash).into(),
-            })).collect()).unwrap_or_default(),
+                vision: m["vision"].as_bool().unwrap_or(d.vision),
+                reasoning: m["reasoning"].as_str().filter(|s| EFFORTS.contains(s)).unwrap_or(&d.reasoning).into(),
+                backend: m["backend"].as_str().filter(|s| BACKENDS.contains(s)).unwrap_or("auto").into(),
+                dflash: m["dflash"].as_bool().unwrap_or(false),
+                };
+                // Older builds saved the 64-layer Glimmer preset even when it exceeded VRAM.
+                if glimmer(k) && m.get("reasoning").is_none() && opts.layers == 64 { opts.layers = -1; }
+                (k.clone(), opts)
+            }).collect()).unwrap_or_default(),
         }
     }
     pub fn save(&self, data: &Path) -> bool {
-        let models: serde_json::Map<String, Value> = self.models.iter().map(|(k, o)| (k.clone(), serde_json::json!({"device": o.device, "ctx": o.ctx, "layers": o.layers, "flash": o.flash}))).collect();
+        let models: serde_json::Map<String, Value> = self.models.iter().map(|(k, o)| (k.clone(), serde_json::json!({
+            "device": o.device, "ctx": o.ctx, "layers": o.layers, "flash": o.flash,
+            "vision": o.vision, "reasoning": o.reasoning, "backend": o.backend, "dflash": o.dflash
+        }))).collect();
         std::fs::write(data.join("local.json"), serde_json::to_string_pretty(&serde_json::json!({"dirs": self.dirs, "models": models})).unwrap_or_default()).is_ok()
     }
-    pub fn opts(&self, id: &str) -> Opts { self.models.iter().find(|m| m.0 == id).map_or_else(Opts::default, |m| m.1.clone()) }
+    pub fn opts(&self, id: &str) -> Opts { self.models.iter().find(|m| m.0 == id).map_or_else(|| Opts::for_model(id), |m| m.1.clone()) }
     pub fn set_opts(&mut self, id: &str, o: Opts) {
         self.models.retain(|m| m.0 != id);
-        if o != Opts::default() { self.models.push((id.into(), o)); }
+        if o != Opts::for_model(id) { self.models.push((id.into(), o)); }
     }
 }
 
@@ -204,7 +238,7 @@ pub fn server_args(o: &Opts, threads: usize) -> Vec<String> {
     if o.device == "cpu" { v.extend(["--device".into(), "none".into(), "-ngl".into(), "0".into()]); }
     else {
         if o.device != "auto" { v.extend(["--device".into(), o.device.clone()]); }
-        v.extend(["-ngl".into(), if o.layers < 0 { "999".into() } else { o.layers.to_string() }]);
+        if o.layers >= 0 { v.extend(["-ngl".into(), o.layers.to_string()]); }
     }
     v.extend(["-c".into(), o.ctx.to_string(), "-fa".into(), o.flash.clone(), "-t".into(), threads.to_string(), "--jinja".into()]);
     v
@@ -226,12 +260,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migrate_old_glimmer_override_once() {
+        let data = std::env::temp_dir().join(format!("lp-glimmer-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let id = "Muse-Glimmer-1.5.gguf";
+        std::fs::write(data.join("local.json"), r#"{"models":{"Muse-Glimmer-1.5.gguf":{"device":"Vulkan0","layers":64}}}"#).unwrap();
+        let mut settings = Settings::load(&data);
+        let mut opts = settings.opts(id);
+        assert_eq!(opts.device, "Vulkan0");
+        assert_eq!(opts.layers, -1);
+        assert_eq!(opts.reasoning, "low");
+        assert!(!opts.vision);
+        assert!(!server_args(&opts, 8).iter().any(|arg| arg == "-ngl"));
+        opts.layers = 64;
+        opts.reasoning = "medium".into();
+        settings.set_opts(id, opts.clone());
+        assert!(settings.save(&data));
+        assert_eq!(Settings::load(&data).opts(id), opts);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
     fn options_make_the_right_arguments() {
         let d = Opts::default();
-        assert_eq!(server_args(&d, 8).join(" "), "-ngl 999 -c 16384 -fa auto -t 8 --jinja");
+        assert_eq!(server_args(&d, 8).join(" "), "-c 16384 -fa auto -t 8 --jinja");
         let cpu = Opts { device: "cpu".into(), ..Opts::default() };
         assert!(server_args(&cpu, 4).join(" ").starts_with("--device none -ngl 0"));
-        let one = Opts { device: "Vulkan1".into(), layers: 24, ctx: 8192, flash: "off".into() };
+        let one = Opts { device: "Vulkan1".into(), layers: 24, ctx: 8192, flash: "off".into(), ..Opts::default() };
         assert_eq!(server_args(&one, 4).join(" "), "--device Vulkan1 -ngl 24 -c 8192 -fa off -t 4 --jinja");
     }
 
@@ -246,7 +301,7 @@ Available devices:
         let d = std::env::temp_dir().join(format!("lp-localset-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let mut s = Settings { dirs: vec!["D:/Models".into()], models: vec![] };
-        s.set_opts("a.gguf", Opts { ctx: 8192, ..Opts::default() });
+        s.set_opts("a.gguf", Opts { ctx: 8192, vision: false, ..Opts::default() });
         s.set_opts("b.gguf", Opts::default());
         assert!(s.save(&d));
         let back = Settings::load(&d);

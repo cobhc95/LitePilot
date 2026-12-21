@@ -1,0 +1,28 @@
+
+201 DIALOGEX 0, 0, 332, 287
+STYLE 0x80C808C0
+CAPTION "Load local model"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", 101, 10, 10, 312, 20
+    LTEXT "&Backend", -1, 10, 38, 95, 10
+    COMBOBOX 111, 110, 35, 212, 100, 0x00210003
+    LTEXT "&Run on", -1, 10, 58, 95, 10
+    COMBOBOX 102, 110, 55, 212, 82, 0x00210003
+    LTEXT "&GPU layers", -1, 10, 78, 95, 10
+    COMBOBOX 103, 110, 75, 212, 110, 0x00210003
+    LTEXT "&Context length", -1, 10, 98, 95, 10
+    COMBOBOX 104, 110, 95, 212, 105, 0x00210003
+    LTEXT "&Flash attention", -1, 10, 118, 95, 10
+    COMBOBOX 105, 110, 115, 212, 65, 0x00210003
+    LTEXT "Reasoning &effort", -1, 10, 138, 95, 10
+    COMBOBOX 110, 110, 135, 212, 80, 0x00210003
+    AUTOCHECKBOX "Enable &vision", 108, 110, 155, 90, 12
+    AUTOCHECKBOX "&DFlash-2 draft", 112, 210, 155, 112, 12
+    LTEXT "", 106, 10, 174, 312, 52
+    PUSHBUTTON "Estimate VRAM", 107, 10, 231, 84, 16
+    PUSHBUTTON "Use speed settings", 109, 100, 231, 102, 16
+    PUSHBUTTON "Benchmark", 113, 208, 231, 114, 16
+    DEFPUSHBUTTON "&Load", 1, 214, 261, 51, 16
+    PUSHBUTTON "Cancel", 2, 271, 261, 51, 16
+END

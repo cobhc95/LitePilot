@@ -98,6 +98,7 @@ pub(super) fn local_opts() -> crate::core::local::Opts {
 /// "On the GPU, 16K context" for a model's line.
 fn opts_line(o: &crate::core::local::Opts) -> String {
     let dev = match o.device.as_str() { "cpu" => "On the CPU".to_string(), "auto" => "On the GPU".to_string(), d => format!("On {d}") };
+    let dev = if o.device == "cpu" || o.backend == "auto" { dev } else { format!("{dev} ({})", o.backend.to_uppercase()) };
     format!("{dev}, {} context", crate::core::local::fmt_ctx(o.ctx))
 }
 fn fmt_size(b: u64) -> String { if b >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{} MB", b / 1_000_000) } }
@@ -158,7 +159,7 @@ pub(super) fn pick_values(p: Pick, st: &St) -> (Vec<String>, usize) {
 /// Where a local model can run: (llama.cpp name, what Settings shows). Best GPU, each GPU the engine sees, or the CPU.
 pub(super) fn device_choices() -> (Vec<String>, Vec<String>) {
     let mut ids = vec!["auto".to_string()];
-    let mut names = vec!["Best GPU (Vulkan)".to_string()];
+    let mut names = vec!["Automatic GPU selection".to_string()];
     for (id, desc) in crate::windows::local::devices() {
         ids.push(id.clone());
         // "NVIDIA GeForce RTX 4080 (16376 MiB, 15000 MiB free)" -> "NVIDIA GeForce RTX 4080"
@@ -190,7 +191,7 @@ pub(super) fn pick_meta(p: Pick) -> (&'static str, &'static str, &'static str) {
         Pick::MemLimit => ("\u{E9D9}", "Memory limit", "Most facts that can be kept"),
         Pick::TidyModel => ("\u{E950}", "Model for tidying", "\u{2190} \u{2192} to choose"),
         Pick::MemMode => ("\u{E8F2}", "Memory mode", "For every account"),
-        Pick::LocalDevice => ("\u{E7F8}", "Run on", "Vulkan works with any GPU"),
+        Pick::LocalDevice => ("\u{E7F8}", "Run on", "Choose a GPU or CPU"),
         Pick::LocalLayers => ("\u{E9D9}", "GPU layers", "Fewer leaves more of the model in RAM"),
         Pick::LocalCtx => ("\u{E8A5}", "Context length", "Longer chats, but more memory"),
         Pick::LocalFlash => ("\u{E945}", "Flash attention", "Faster and smaller on most GPUs"),
@@ -322,7 +323,7 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             let ls = crate::core::local::Settings::load(&app().data);
             let mut v = vec![];
             match crate::windows::local::engine_version() {
-                Some(ver) => v.push(row(g("\u{E73E}"), "Engine ready", &format!("llama.cpp {ver}, kept in LitePilot's folder"), Kind::Info)),
+                Some(ver) => v.push(row(g("\u{E895}"), "Check for llama.cpp updates", &format!("Installed engine: llama.cpp {ver}"), Kind::Run(Run::LocalEngine))),
                 None => {
                     v.push(row(g("\u{E896}"), "Download the engine now", "llama.cpp's server, about 40 MB. Otherwise it's offered the first time you chat with a local model", Kind::Run(Run::LocalEngine)));
                 }
@@ -347,7 +348,7 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
             let auto: Vec<String> = crate::core::local::model_roots(&home, &app().data).into_iter().map(|p| p.to_string_lossy().to_string())
                 .filter(|p| !ls.dirs.contains(p)).collect();
-            v.push(hint(&format!("Also searched: {}. Models run with llama.cpp on your GPU through Vulkan (or the CPU); nothing leaves this PC.", auto.join(", "))));
+            v.push(hint(&format!("Also searched: {}. Models run with llama.cpp on your GPU or CPU. Inference stays on this PC.", auto.join(", "))));
             v
         }
         Page::LocalModel => {
@@ -363,7 +364,8 @@ pub(super) fn rows_for(page: Page, st: &St, query: &str) -> Vec<Row> {
             picks.extend([Pick::LocalCtx, Pick::LocalFlash]);
             for p in picks { let x = pick_meta(p); v.push(row(g(x.0), x.1, x.2, Kind::Pick(p))); }
             if crate::windows::local::engine_version().is_none() { v.push(hint("Your GPUs are listed here once the engine is downloaded.")); }
-            v.push(row(g("\u{E72C}"), "Back to the defaults", "Best GPU, all layers, 16K context, flash attention auto", Kind::Run(Run::LocalReset)));
+            let defaults = if crate::core::local::glimmer(&m.id) { "Auto fit, 4K context, flash attention on, text only, low reasoning" } else { "Automatic GPU and layer fit, 16K context, flash attention auto" };
+            v.push(row(g("\u{E72C}"), "Back to the defaults", defaults, Kind::Run(Run::LocalReset)));
             v.push(hint("Changes apply to the next message: the model loads again with them. If it runs out of memory, try fewer GPU layers or a shorter context."));
             v
         }

@@ -1,14 +1,53 @@
 //! The built-in local engine (see core::local): downloads llama.cpp's `llama-server` once, after asking, and runs it
 //! hidden with the chosen GGUF model. It lives in a job object, so it ends with LitePilot; picking another model
 //! restarts it with that one.
+pub mod backend;
 use super::util::{data_dir, hidden, job_for, w};
 use crate::core::local::{self as l, Gguf};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-struct Running { model: String, args: Vec<String>, child: std::process::Child, job: windows_sys::Win32::Foundation::HANDLE }
+struct Running { model: String, opts: l::Opts, child: std::process::Child, job: windows_sys::Win32::Foundation::HANDLE }
 unsafe impl Send for Running {}
 static SERVER: Mutex<Option<Running>> = Mutex::new(None);
+static GPU_CHECK: Mutex<Option<(u32, std::sync::mpsc::Receiver<(u64, u64)>)>> = Mutex::new(None);
+
+// Windows reports shared allocations per process and adapter. Sample once after
+// loading and ignore small staging buffers and adapters with only shared memory.
+fn check_gpu_memory(pid: u32) {
+    let (send, receive) = std::sync::mpsc::channel();
+    *GPU_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = Some((pid, receive));
+    std::thread::spawn(move || {
+        let mut cmd = hidden("powershell.exe");
+        let script = format!(r#"Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -Filter "Name LIKE 'pid_{pid}_%'" | ForEach-Object {{ "$($_.DedicatedUsage) $($_.SharedUsage)" }}"#);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        if let Ok((output, _)) = super::util::run_for(cmd, 10) {
+            let bytes = output.lines().filter_map(|line| {
+                let (dedicated, shared) = line.trim().split_once(' ')?;
+                Some((dedicated.parse::<u64>().ok()?, shared.parse::<u64>().ok()?))
+            }).fold((0, 0), |(d, s), (dedicated, shared)| (d + dedicated, s + shared));
+            let _ = send.send(bytes);
+        }
+    });
+}
+
+/// Poll from the existing load timer. A pending sample keeps the timer alive.
+pub fn gpu_warning(model: &str) -> Result<Option<String>, ()> {
+    let mut pending = GPU_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((pid, receiver)) = pending.as_ref() else { return Ok(None) };
+    let (dedicated, bytes) = match receiver.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => return Err(()),
+        Err(_) => (0, 0),
+        Ok(bytes) => bytes,
+    };
+    let pid = *pid;
+    *pending = None;
+    drop(pending);
+    if bytes < 512 * 1024 * 1024 { return Ok(None); }
+    let Ok(server) = SERVER.try_lock() else { return Ok(None) };
+    if !server.as_ref().is_some_and(|r| r.child.id() == pid && r.model == model) { return Ok(None); }
+    Ok(Some(format!("GPU memory: {:.1} GiB dedicated, {:.1} GiB shared. Shared memory may slow replies. Try Auto GPU layers or free some VRAM.", dedicated as f64 / 1073741824.0, bytes as f64 / 1073741824.0)))
+}
 /// The model loading now and how far along (0 to 99), for the bar in the model chip.
 static LOADING: Mutex<Option<(String, u8)>> = Mutex::new(None);
 
@@ -57,10 +96,18 @@ fn projector(model: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Whether the local model `id` can see images (its folder has a vision add-on).
-pub fn sees_images(id: &str) -> bool { models().into_iter().find(|m| m.id == id).is_some_and(|m| projector(&m.path).is_some()) }
+pub fn sees_images(id: &str) -> bool {
+    l::Settings::load(&data_dir()).opts(id).vision
+        && models().into_iter().find(|m| m.id == id).is_some_and(|m| has_projector(&m))
+}
+
+pub fn has_projector(model: &Gguf) -> bool { projector(&model.path).is_some() }
 
 /// The local models that can see images, by name.
-pub fn vision_models() -> Vec<String> { models().into_iter().filter(|m| projector(&m.path).is_some()).map(|m| m.name).collect() }
+pub fn vision_models() -> Vec<String> {
+    let settings = l::Settings::load(&data_dir());
+    models().into_iter().filter(|m| settings.opts(&m.id).vision && has_projector(m)).map(|m| m.name).collect()
+}
 
 /// Ends the engine (another model was picked, or the app is closing).
 fn stop(r: Running) {
@@ -75,25 +122,66 @@ fn stop(r: Running) {
 /// Makes sure the engine is serving `model` and ready. Blocks (download, model load): call it off the window thread.
 /// `phase` shows progress in the reply bubble.
 pub fn ensure(model: &str, phase: &dyn Fn(&str)) -> Result<(), String> {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let args = l::server_args(&l::Settings::load(&data_dir()).opts(model), threads);
+    ensure_with_update(model, phase, true)
+}
+
+fn ensure_with_update(model: &str, phase: &dyn Fn(&str), offer_update: bool) -> Result<(), String> {
+    let mut opts = l::Settings::load(&data_dir()).opts(model);
+    opts.reasoning.clear(); // sent with each request, so changing it needs no reload
     let mut g = SERVER.lock().unwrap_or_else(|e| e.into_inner());
     // Already serving this model with these options: nothing to do. Changed options restart it.
     if let Some(r) = g.as_mut() {
-        if r.model == model && r.args == args && matches!(r.child.try_wait(), Ok(None)) { return Ok(()); }
+        if r.model == model && r.opts == opts && matches!(r.child.try_wait(), Ok(None)) { return Ok(()); }
     }
     if let Some(r) = g.take() { stop(r); }
     let m = models().into_iter().find(|m| m.id == model)
         .ok_or_else(|| format!("The model file \u{201C}{model}\u{201D} wasn't found. Pick a model again from the list."))?;
     if !server_exe().exists() { install(phase)?; }
-    phase(&format!("Loading {}", m.name));
-    // A vision model's add-on goes with it, so it can be sent images (and pasted screenshots).
-    // (Kept out of `args`, which is what a running engine is compared against.)
-    let mut run_args = args.clone();
-    if let Some(p) = projector(&m.path) { run_args.extend(["--mmproj".into(), p.to_string_lossy().into_owned()]); }
+    let mut attempt = opts.clone();
+    let mut result = launch(&m, &attempt, phase);
+    if result.is_err() && opts.backend == "auto" && matches!(backend::selected(&opts), "rocm" | "cuda") {
+        phase("Retrying with Vulkan");
+        attempt.backend = "vulkan".into();
+        result = launch(&m, &attempt, phase);
+    }
+    let mut r = match result {
+        Err(error) if offer_update && needs_engine_update(&error) && matches!(backend::selected(&attempt), "cpu" | "vulkan") => {
+            let version = engine_version();
+            install(phase).map_err(|update| format!("{error}\n{update}"))?;
+            if engine_version() == version {
+                return Err(format!("{error}\nLitePilot's llama.cpp engine is already on the latest available Windows build."));
+            }
+            launch(&m, &attempt, phase)?
+        }
+        result => result?,
+    };
+    r.opts = opts.clone();
+    if opts.device != "cpu" { check_gpu_memory(r.child.id()); }
+    *g = Some(r);
+    Ok(())
+}
+
+fn needs_engine_update(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("unknown projector type") || error.contains("unknown model architecture")
+}
+
+fn launch(m: &Gguf, opts: &l::Opts, phase: &dyn Fn(&str)) -> Result<Running, String> {
+    let model = m.id.as_str();
+    let (dir, runtime) = backend::runtime(opts, phase)?;
+    phase(&format!("Loading {} Â· {}", m.name, runtime.device));
+    let mut run_args = backend::arguments(m, &runtime)?;
+    if runtime.layers < 0 && runtime.device != "cpu" {
+        let margin = backend::fit_margin(&runtime, &dir);
+        run_args.extend(["--fit-target".into(), margin.to_string()]);
+    }
+    run_args.extend(["--parallel".into(), "1".into()]);
+    if opts.vision {
+        if let Some(p) = projector(&m.path) { run_args.extend(["--mmproj".into(), p.to_string_lossy().into_owned()]); }
+    }
     let log = std::fs::File::create(log_file()).map_err(|e| format!("Couldn't write the engine log: {e}"))?;
-    let mut c = hidden(&server_exe().to_string_lossy());
-    c.current_dir(engine_dir())
+    let mut c = hidden(&dir.join("llama-server.exe").to_string_lossy());
+    c.current_dir(dir)
         .args(["--host", "127.0.0.1", "--port", &l::PORT.to_string(), "-m"]).arg(&m.path)
         // The model's own options (Settings > Local models), with chat templates that understand tool calls.
         .args(&run_args).args(["--alias", model])
@@ -102,21 +190,151 @@ pub fn ensure(model: &str, phase: &dyn Fn(&str)) -> Result<(), String> {
     let job = job_for(&child);
     let total = model_bytes(&m.path).max(1);
     set_loading(Some((model.to_string(), 0)));
-    let r = wait_ready(model, &args, child, job, total);
+    let r = wait_ready(model, opts, child, job, total);
     set_loading(None);
-    *g = Some(r?);
-    Ok(())
+    r
+}
+
+pub struct FitReport {
+    pub summary: String,
+    pub prefill: Option<(l::Opts, String)>,
+    pub suggestion: Option<(l::Opts, String)>,
+}
+
+struct Estimate {
+    summary: String,
+    host_weights: u64,
+    over_budget: bool,
+}
+
+/// Compare faster presets against the requested configuration using current device memory.
+pub fn estimate_vram(model: &Gguf, opts: &l::Opts) -> FitReport {
+    let kind = backend::selected(opts);
+    let dir = backend::directory(kind);
+    let estimator = dir.join("llama-fit-params.exe");
+    if matches!(kind, "rocm" | "cuda") && !dir.join("llama-server.exe").exists() {
+        return FitReport { summary: format!("Select Load to download the {} engine. You can estimate VRAM after installation.", kind.to_uppercase()), prefill: None, suggestion: None };
+    }
+    if !estimator.is_file() {
+        let summary = format!("Weights on disk: {:.1} GiB. Install the llama.cpp engine to estimate VRAM.", model_bytes(&model.path) as f64 / 1024_f64.powi(3));
+        return FitReport { summary, prefill: None, suggestion: None };
+    }
+    let mut devices_cmd = hidden(&estimator.to_string_lossy());
+    devices_cmd.current_dir(&dir).arg("--list-devices");
+    let free = super::util::run_for(devices_cmd, 5).ok().map_or_else(Vec::new, |(out, err)| {
+        l::parse_devices(&format!("{out}\n{err}")).into_iter().filter_map(|(id, desc)| {
+            let (_, free) = desc.rsplit_once(", ")?;
+            Some((id, free.split_whitespace().next()?.parse::<u64>().ok()?))
+        }).collect()
+    });
+    let vision_mib = projector(&model.path).and_then(|path| std::fs::metadata(path).ok())
+        .map_or(0, |meta| meta.len().div_ceil(1024 * 1024));
+    let draft_mib = if opts.dflash { backend::draft(model).and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len().div_ceil(1024 * 1024)) } else { 0 };
+    let margin = if running().is_some() { 1024 } else {
+        backend::runtime(opts, &|_| {}).map_or(1024, |(dir, resolved)| backend::fit_margin(&resolved, &dir))
+    };
+    let estimate = |options: &l::Opts| {
+        let (dir, resolved) = backend::runtime(options, &|_| {})?;
+        estimate_configuration(model, &resolved, draft_mib + if options.vision { vision_mib } else { 0 }, &free, &dir, margin)
+    };
+    let baseline = estimate(opts);
+    let mut summary = match &baseline { Ok(result) => result.summary.clone(), Err(error) => error.clone() };
+    if baseline.as_ref().is_ok_and(|result| !result.over_budget && result.host_weights < 1024) {
+        return FitReport { summary, prefill: None, suggestion: None };
+    }
+
+    let mut faster = opts.clone();
+    if kind == "cpu" { faster.device = "auto".into(); faster.backend = "auto".into(); }
+    faster.ctx = faster.ctx.min(4096);
+    faster.layers = -1;
+    if faster.flash == "off" { faster.flash = "auto".into(); }
+    let mut best = baseline.ok();
+    let mut prefill = None;
+    let mut suggestion = None;
+    let modes: &[bool] = if opts.vision && vision_mib > 0 { &[true, false] } else { std::slice::from_ref(&opts.vision) };
+    for &vision in modes {
+        faster.vision = vision;
+        if faster == *opts { continue; }
+        let Ok(result) = estimate(&faster) else { continue };
+        if result.over_budget || !best.as_ref().is_none_or(|current| current.over_budget || result.host_weights.saturating_add(128) < current.host_weights) { continue; }
+        if vision == opts.vision { prefill = Some((faster.clone(), result.summary.clone())); }
+        suggestion = Some((faster.clone(), result.summary.clone()));
+        best = Some(result);
+        if best.as_ref().is_some_and(|result| result.host_weights < 1024) { break; }
+    }
+    if let Some((candidate, _)) = &suggestion {
+        let mode = if opts.vision && !candidate.vision { " and text-only mode" } else { "" };
+        summary.push_str(&format!(" Try {} context with Auto GPU layers{mode}.", l::fmt_ctx(candidate.ctx)));
+    } else {
+        summary.push_str(" No faster fit found. Free GPU memory or use a smaller model.");
+    }
+    FitReport { summary, prefill, suggestion }
+}
+
+/// Estimate weights, context, and compute buffers without loading the model.
+fn estimate_configuration(model: &Gguf, opts: &l::Opts, projector_mib: u64, free: &[(String, u64)], dir: &std::path::Path, margin: u64) -> Result<Estimate, String> {
+    if opts.device == "cpu" {
+        return Ok(Estimate { summary: "CPU only. Generation may be slow.".into(), host_weights: model_bytes(&model.path) / (1024 * 1024), over_budget: false });
+    }
+    let estimator = dir.join("llama-fit-params.exe");
+    let mut args = l::server_args(opts, 1);
+    args.retain(|arg| arg != "--jinja");
+    args.extend(["--parallel".into(), "1".into()]);
+    let run = |extra: &[String]| {
+        let mut cmd = hidden(&estimator.to_string_lossy());
+        cmd.current_dir(dir).arg("-m").arg(&model.path).args(&args).args(extra);
+        super::util::run_for(cmd, 10).map_err(|_| "VRAM estimation did not finish.".to_owned())
+    };
+    let fitted = if opts.layers < 0 {
+        let (stdout, _) = run(&["--fit-target".into(), (margin + projector_mib).to_string()])?;
+        let fitted: Vec<String> = stdout.split_whitespace().map(str::to_owned).collect();
+        if fitted.is_empty() { return Err("llama.cpp could not fit this configuration to currently available VRAM.".into()); }
+        fitted
+    } else { Vec::new() };
+    let mut print = fitted;
+    print.extend(["--fit-print".into(), "on".into()]);
+    let (stdout, _) = run(&print)?;
+    let rows: Vec<_> = stdout.lines().filter_map(memory_estimate).collect();
+    if rows.is_empty() { return Err("This engine could not estimate VRAM for the selected model.".into()); }
+    let host_weights = rows.iter().find(|(name, _, _)| *name == "Host").map_or(0, |(_, weights, _)| *weights);
+    let mut over_budget = false;
+    let estimates = rows.into_iter().filter(|(name, _, _)| *name != "Host").enumerate().map(|(i, (device, _, mib))| {
+        let mib = mib + if i == 0 { projector_mib } else { 0 };
+        over_budget |= free.iter().any(|(id, available)| id == device && mib > available.saturating_sub(margin.saturating_sub(1024)));
+        format!("{device} {:.1} GiB", mib as f64 / 1024.0)
+    }).collect::<Vec<_>>().join(", ");
+    let mut summary = if estimates.is_empty() { "No estimated GPU offload.".into() } else { format!("Estimated VRAM: {estimates}.") };
+    if projector_mib > 0 { summary.push_str(" Includes add-on weights. Extra buffers may use more."); }
+    if over_budget { summary.push_str(" Exceeds currently free VRAM."); }
+    if host_weights >= 1024 { summary.push_str(&format!(" {:.1} GiB of weights on CPU may slow generation.", host_weights as f64 / 1024.0)); }
+    Ok(Estimate { summary, host_weights, over_budget })
+}
+
+fn memory_estimate(line: &str) -> Option<(&str, u64, u64)> {
+    let mut fields = line.split_whitespace();
+    let device = fields.next()?;
+    let weights: u64 = fields.next()?.parse().ok()?;
+    let context: u64 = fields.next()?.parse().ok()?;
+    let compute: u64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() { return None; }
+    Some((device, weights, weights + context + compute))
+}
+
+#[test]
+fn separates_host_weights_from_gpu_memory() {
+    assert_eq!(memory_estimate("Vulkan0 11129 305 465"), Some(("Vulkan0", 11129, 11899)));
+    assert_eq!(memory_estimate("Host 721 0 70"), Some(("Host", 721, 791)));
+    assert_eq!(memory_estimate("invalid engine output"), None);
 }
 
 /// Waits until the engine answers /health, keeping the loading bar up to date. A big model can take minutes.
-fn wait_ready(model: &str, args: &[String], mut child: std::process::Child, job: windows_sys::Win32::Foundation::HANDLE, total: u64) -> Result<Running, String> {
-    let args = args.to_vec();
+fn wait_ready(model: &str, opts: &l::Opts, mut child: std::process::Child, job: windows_sys::Win32::Foundation::HANDLE, total: u64) -> Result<Running, String> {
     // Ready when /health says so; a big model can take minutes to load.
     let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
     let health = format!("http://127.0.0.1:{}/health", l::PORT);
     loop {
         if let Ok(Some(_)) = child.try_wait() {
-            stop(Running { model: model.into(), args: args.clone(), child, job });
+            stop(Running { model: model.into(), opts: opts.clone(), child, job });
             return Err(format!("The local engine stopped while loading the model. {}", last_error()));
         }
         if super::http::get_text(&health, &[]).is_ok() { break; }
@@ -125,29 +343,46 @@ fn wait_ready(model: &str, args: &[String], mut child: std::process::Child, job:
         let shown = loading(model).unwrap_or(0).max(pct);
         set_loading(Some((model.to_string(), shown)));
         if std::time::Instant::now() > end {
-            stop(Running { model: model.into(), args: args.clone(), child, job });
+            stop(Running { model: model.into(), opts: opts.clone(), child, job });
             return Err("The model took more than 10 minutes to load.".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
-    Ok(Running { model: model.into(), args, child, job })
+    Ok(Running { model: model.into(), opts: opts.clone(), child, job })
 }
 
 /// Starts loading `model` in the background right away (it was just picked), so the first message doesn't wait.
 /// Any error shows when a message is sent, which tries again.
 pub fn preload(model: &str) {
-    if any_loading() || running().as_deref() == Some(model) { return; }
+    if any_loading() { return; }
     let m = model.to_string();
     // Shown at once, before the engine has even started.
     set_loading(Some((m.clone(), 0)));
-    std::thread::spawn(move || { let _ = ensure(&m, &|_| {}); set_loading(None); });
+    std::thread::spawn(move || { let _ = ensure_with_update(&m, &|_| {}, false); set_loading(None); });
 }
 
 /// The engine log's last meaningful line (why it failed: out of memory, unknown model type...).
 fn last_error() -> String {
-    let t = std::fs::read_to_string(log_file()).unwrap_or_default();
-    let line = t.lines().rev().find(|l| { let l = l.to_lowercase(); l.contains("error") || l.contains("failed") }).or_else(|| t.lines().rev().find(|l| !l.trim().is_empty()));
+    engine_error(&std::fs::read_to_string(log_file()).unwrap_or_default())
+}
+
+fn engine_error(log: &str) -> String {
+    let errors = || log.lines().rev().filter(|line| line.contains(" E ") && !line.contains("exiting due to model loading error"));
+    let line = errors().find(|line| needs_engine_update(line))
+        .or_else(|| errors().find(|line| line.contains("error:")))
+        .or_else(|| errors().next())
+        .or_else(|| log.lines().rev().find(|l| !l.trim().is_empty()));
     line.map(|l| format!("It said: {}", l.trim().chars().take(300).collect::<String>())).unwrap_or_default()
+}
+
+#[test]
+fn engine_error_identifies_unsupported_models_without_mistaking_allocation_failures() {
+    let log = "0.06 E mtmd_init_from_file: error: unknown projector type: muse-glimmer-1.5\n0.07 E srv server_run_i: exiting due to model loading error";
+    let error = engine_error(log);
+    assert!(error.contains("muse-glimmer-1.5"));
+    assert!(needs_engine_update(&error));
+    assert!(needs_engine_update("unknown model architecture: example"));
+    assert!(!needs_engine_update(&engine_error("0.06 E failed to allocate buffer")));
 }
 
 fn has_vulkan() -> bool {
@@ -160,12 +395,15 @@ fn install(phase: &dyn Fn(&str)) -> Result<(), String> {
     phase("Looking for the local engine");
     let json = super::http::get_text(l::RELEASES_API, &[("Accept".into(), "application/vnd.github+json".into())])?;
     let e = l::pick_engine(&json, has_vulkan()).ok_or("Couldn't find a Windows build of llama.cpp to download.")?;
+    let current = engine_version();
+    if current.as_deref() == Some(e.tag.as_str()) { return Ok(()); }
+    let action = if current.is_some() { "Update the local engine" } else { "Download the local engine" };
     let text = format!(
-        "Local models need an engine to run them. LitePilot can download llama.cpp's server (open source, {} MB, release {}) from github.com/ggml-org/llama.cpp. It is kept in LitePilot's folder and only used by LitePilot.\n\nDownload it now?",
-        (e.size + 999_999) / 1_000_000, e.tag);
+        "{action} to llama.cpp {} ({} MB) from github.com/ggml-org/llama.cpp?",
+        e.tag, (e.size + 999_999) / 1_000_000);
     // The live test runs unattended; the app always asks.
     let yes = cfg!(test) || unsafe { MessageBoxW(std::ptr::null_mut(), w(&text).as_ptr(), w("LitePilot: download the local engine?").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) } == IDYES;
-    if !yes { return Err("Local models need the engine. It wasn't downloaded.".into()); }
+    if !yes { return Err("Engine download cancelled.".into()); }
     phase("Downloading the local engine");
     let bytes = super::http::fetch(&e.url, 400_000_000).ok_or("The engine download failed. Check your connection and try again.")?;
     use sha2::{Digest, Sha256};
@@ -174,20 +412,34 @@ fn install(phase: &dyn Fn(&str)) -> Result<(), String> {
     let tmp = data_dir().join("engine-new");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let unpacked = tmp.join("unpacked");
+    std::fs::create_dir(&unpacked).map_err(|e| e.to_string())?;
     let zip = tmp.join("engine.zip");
     std::fs::write(&zip, &bytes).map_err(|e| format!("Couldn't save the engine: {e}"))?;
     // Windows' own tar unpacks ZIP files.
     let mut c = hidden("tar.exe");
-    c.arg("-xf").arg(&zip).arg("-C").arg(&tmp);
+    c.arg("-xf").arg(&zip).arg("-C").arg(&unpacked);
     super::util::run_for(c, 120)?;
     let _ = std::fs::remove_file(&zip);
     // The files may sit in a subfolder: use the folder that holds llama-server.exe.
-    let found = walk_for(&tmp, "llama-server.exe").ok_or("The download had no llama-server.exe.")?;
-    let src = found.parent().map(PathBuf::from).unwrap_or(tmp.clone());
-    let _ = std::fs::remove_dir_all(engine_dir());
-    std::fs::rename(&src, engine_dir()).map_err(|e| format!("Couldn't install the engine: {e}"))?;
+    let found = walk_for(&unpacked, "llama-server.exe").ok_or("The download had no llama-server.exe.")?;
+    let src = found.parent().ok_or("Couldn't locate the unpacked engine folder.")?;
+    std::fs::write(src.join("version.txt"), &e.tag).map_err(|e| e.to_string())?;
+    let dest = engine_dir();
+    let backup = data_dir().join("engine-previous");
+    let had_engine = dest.exists();
+    if had_engine {
+        std::fs::rename(&dest, &backup).map_err(|e| format!("Couldn't move the existing engine: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(src, &dest) {
+        if had_engine {
+            std::fs::rename(&backup, &dest).map_err(|restore| format!("Couldn't install the engine: {e}. Couldn't restore it from {}: {restore}", backup.display()))?;
+        }
+        return Err(format!("Couldn't install the engine: {e}"));
+    }
+    if had_engine { let _ = std::fs::remove_dir_all(&backup); }
     let _ = std::fs::remove_dir_all(&tmp);
-    let _ = std::fs::write(engine_dir().join("version.txt"), &e.tag);
+    *DEVICES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(())
 }
 
@@ -236,8 +488,12 @@ pub fn scan_devices() -> bool {
     true
 }
 
-/// Downloads the engine now (Settings button). Blocks.
-pub fn install_now() -> Result<(), String> { if server_exe().exists() { Ok(()) } else { install(&|_| {}) } }
+/// Checks for and installs an engine update from Settings, serialized with model loading.
+pub fn install_now() -> Result<(), String> {
+    let mut server = SERVER.try_lock().map_err(|_| "Wait for the current model to finish loading and try again.")?;
+    if let Some(r) = server.take() { stop(r); }
+    install(&|_| {})
+}
 
 /// Keeps the "Local models" account in step with the GGUF files on this PC: made when the first model is found,
 /// its model list rewritten from what is on disk, and its model moved when that file is gone. True when the
@@ -262,6 +518,10 @@ pub fn sync_profile(cfg: &mut crate::core::config::Config, data: &std::path::Pat
     if models::load(data, &p.id) != list { models::save(data, &p.id, &list); }
     if !list.iter().any(|m| m.id == p.model) {
         if let Some(m) = list.first() { p.model = m.id.clone(); changed = true; }
+    }
+    if l::glimmer(&p.model) {
+        let effort = l::Settings::load(data).opts(&p.model).reasoning;
+        if p.effort != effort { p.effort = effort; changed = true; }
     }
     changed
 }

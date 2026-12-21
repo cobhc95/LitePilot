@@ -4,6 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=litepilot.manifest");
     println!("cargo:rerun-if-changed=litepilot.ico");
+    println!("cargo:rerun-if-changed=src/windows/local_load.rc");
     println!("cargo:rerun-if-changed=Cargo.toml");
     // The Google OAuth client for memory sync, kept out of git: google-oauth.json is the file Google Cloud
     // Console downloads for a "Desktop app" client ({"installed": {"client_id", "client_secret"}}). Without
@@ -27,7 +28,9 @@ fn main() {
         if let Some(rc) = find_rc() {
             let rc_file = out.join("litepilot.rc");
             let ico = dir.join("litepilot.ico");
-            if std::fs::write(&rc_file, resource_script(&ico, &std::env::var("CARGO_PKG_VERSION").unwrap())).is_err() {
+            let mut script = resource_script(&ico, &std::env::var("CARGO_PKG_VERSION").unwrap());
+            script.push_str(include_str!("src/windows/local_load.rc"));
+            if std::fs::write(&rc_file, script).is_err() {
                 println!("cargo:warning=could not write the resource script; using the default icon");
                 return;
             }

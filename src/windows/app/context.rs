@@ -98,9 +98,11 @@ fn summarize(model: &str, prompt: &str) -> Result<String, String> {
         "You write short, faithful summaries of conversations.", "", &serde_json::Value::Null, &[], false);
     // No thinking first: a summary doesn't need it, and a thinking model would take many times longer.
     let mut r = r;
-    if let Ok(mut b) = serde_json::from_str::<serde_json::Value>(&r.body) {
+    if !crate::core::local::glimmer(model) {
+        if let Ok(mut b) = serde_json::from_str::<serde_json::Value>(&r.body) {
         b["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
         r.body = b.to_string();
+        }
     }
     let (text, err) = (RefCell::new(String::new()), RefCell::new(None));
     http::stream(&r, ApiFormat::OpenAi, &http::HttpCancel::default(), &|e| match e {

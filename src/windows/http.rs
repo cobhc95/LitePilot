@@ -203,7 +203,57 @@ pub fn month() -> String {
     format!("{:04}-{:02}", t.wYear, t.wMonth)
 }
 
+/// llama.cpp may send timings and usage in separate chunks. Count streamed pieces
+/// only as an approximation when the engine omits the reasoning token breakdown.
+#[derive(Default)]
+struct LocalStream {
+    stats: LocalStats,
+    reasoning_reported: bool,
+    tools: bool,
+}
+
+impl LocalStream {
+    fn observe(&mut self, data: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { return };
+        let delta = &v["choices"][0]["delta"];
+        self.tools |= delta["tool_calls"].is_array();
+        if delta["content"].as_str().is_some_and(|s| !s.is_empty()) { self.stats.visible += 1; }
+        if delta["reasoning_content"].as_str().is_some_and(|s| !s.is_empty()) { self.stats.reasoning += 1; }
+        let timings = &v["timings"];
+        if let Some(ms) = timings["prompt_ms"].as_f64() { self.stats.prompt_ms = ms; }
+        if let Some(ms) = timings["predicted_ms"].as_f64() { self.stats.generation_ms = ms; }
+        let usage = &v["usage"];
+        if let Some(n) = usage["prompt_tokens"].as_u64().or_else(|| timings["prompt_n"].as_u64()) { self.stats.prompt = n; }
+        if let Some(n) = usage["completion_tokens"].as_u64().or_else(|| timings["predicted_n"].as_u64()) { self.stats.generated = n; }
+        if let Some(n) = usage["completion_tokens_details"]["reasoning_tokens"].as_u64() {
+            self.stats.reasoning = n;
+            self.reasoning_reported = true;
+        }
+    }
+
+    fn finish(mut self) -> LocalStats {
+        if self.reasoning_reported && !self.tools {
+            self.stats.visible = self.stats.generated.saturating_sub(self.stats.reasoning);
+        } else {
+            self.stats.approximate = true;
+        }
+        self.stats
+    }
+}
+
+#[test]
+fn local_stream_keeps_generation_and_prompt_times_separate() {
+    let mut stream = LocalStream::default();
+    stream.observe(r#"{"timings":{"prompt_ms":2664,"predicted_ms":37501,"predicted_n":187}}"#);
+    stream.observe(r#"{"usage":{"prompt_tokens":445,"completion_tokens":187,"completion_tokens_details":{"reasoning_tokens":180}}}"#);
+    let stats = stream.finish();
+    assert_eq!((stats.prompt, stats.visible, stats.reasoning), (445, 7, 180));
+    assert!(stats.label(40.1).contains("5.0 tok/s"));
+}
+
 pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn Fn(Event)) {
+    let mut local = req.url.strip_prefix(crate::core::local::BASE_URL)
+        .filter(|path| *path == "/chat/completions").map(|_| LocalStream::default());
     let Some(u) = parse_url(&req.url) else {
         return sink(Event::Error(format!("Invalid base URL: {}", req.url)));
     };
@@ -254,6 +304,7 @@ pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn F
                 lines.feed(&buf[..n as usize], |l| {
                     if finished { return; }
                     if let Some(d) = l.strip_prefix("data:") {
+                        if let Some(stream) = &mut local { stream.observe(d); }
                         if billed.is_some() { if let Some(u) = parse_usage(f, d) { used.merge(u); } }
                         for e in parse_sse_all(f, d) {
                             if finished { break; }
@@ -264,6 +315,7 @@ pub fn stream(req: &HttpRequest, f: ApiFormat, cancel: &HttpCancel, sink: &dyn F
                 });
                 if finished { break; }
             }
+            if let Some(stream) = local.filter(|s| s.stats.generated > 0) { sink(Event::LocalStats(stream.finish())); }
             if let Some((dir, account)) = billed.filter(|_| used.total() > 0) { record_spend(&dir, &account, &req.body, &used); }
             if status >= 300 {
                 sink(Event::Error(http_error(status, &String::from_utf8_lossy(&errbody))));

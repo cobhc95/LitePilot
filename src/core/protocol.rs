@@ -14,6 +14,7 @@ pub enum Event {
     Tokens(u64),
     /// How full the model's context was after a call: everything it read and wrote (local models).
     Context(u64),
+    LocalStats(LocalStats),
     Done,
     Error(String),
     /// A piece of a tool call the model is making (API accounts): which call, and any of its id, name and
@@ -21,6 +22,41 @@ pub enum Event {
     ToolDelta { index: usize, id: String, name: String, args: String },
     /// The model's reasoning text, kept only to send back with its tool calls (some models require it).
     Reasoning(String),
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct LocalStats {
+    pub prompt: u64,
+    pub generated: u64,
+    pub reasoning: u64,
+    pub visible: u64,
+    pub prompt_ms: f64,
+    pub generation_ms: f64,
+    pub approximate: bool,
+}
+
+impl LocalStats {
+    pub fn merge(&mut self, other: Self) {
+        self.prompt += other.prompt;
+        self.generated += other.generated;
+        self.reasoning += other.reasoning;
+        self.visible += other.visible;
+        self.prompt_ms += other.prompt_ms;
+        self.generation_ms += other.generation_ms;
+        self.approximate |= other.approximate;
+    }
+
+    pub fn label(&self, total: f32) -> String {
+        let approx = if self.approximate { "~" } else { "" };
+        let mut label = format!("{total:.1}s");
+        if self.generation_ms > 0.0 {
+            label.push_str(&format!(" · {:.1} tok/s", self.generated as f64 * 1000.0 / self.generation_ms));
+        }
+        label.push_str(&format!(" · {} prompt", self.prompt));
+        if self.prompt_ms > 0.0 { label.push_str(&format!(" ({:.1}s)", self.prompt_ms / 1000.0)); }
+        label.push_str(&format!(" · {approx}{} reasoning · {approx}{} visible", self.reasoning, self.visible));
+        label
+    }
 }
 
 /// Gemini CLI's ACP `session/update` notifications: the reply's text, and what it is busy with.
@@ -139,7 +175,10 @@ pub fn build_request_with(f: ApiFormat, base: &str, model: &str, key: &str, msgs
             let mut messages = chat_msgs(f, msgs, att);
             if !system.is_empty() { messages.insert(0, json!({"role": "system", "content": system})); }
             let mut body = json!({"model": model, "stream": true, "stream_options": {"include_usage": true}, "messages": messages});
-            if !effort.is_empty() { body["reasoning_effort"] = effort.into(); }
+            if super::local::is_builtin(base) && super::local::glimmer(model) {
+                let level = if super::local::EFFORTS.contains(&effort) { effort } else { "low" };
+                body["chat_template_kwargs"] = json!({"reasoning_effort": level});
+            } else if !effort.is_empty() { body["reasoning_effort"] = effort.into(); }
             HttpRequest { url: format!("{base}/chat/completions"), headers, body: body.to_string() }
         }
         ApiFormat::Responses => {
@@ -399,6 +438,16 @@ pub fn flatten_prompt(msgs: &[Msg]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glimmer_uses_template_effort_only_on_the_builtin_engine() {
+        let body = |base, effort| {
+            let req = build_request_with(ApiFormat::OpenAi, base, "unsloth/Muse-Glimmer-1.5-30B.gguf", "", &[], std::path::Path::new("."), "", effort);
+            serde_json::from_str::<Value>(&req.body).unwrap()
+        };
+        assert_eq!(body(crate::core::local::BASE_URL, "")["chat_template_kwargs"]["reasoning_effort"], "low");
+        assert_eq!(body(crate::core::local::BASE_URL, "medium")["chat_template_kwargs"]["reasoning_effort"], "medium");
+        assert_eq!(body("https://example.org", "high")["reasoning_effort"], "high");
+    }
     #[test]
     fn effort_is_sent_in_each_formats_own_field() {
         let m = [Msg::new("user", "hi")];

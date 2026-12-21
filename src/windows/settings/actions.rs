@@ -409,14 +409,21 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
             rebuild(st);
         }
         Run::LocalUse | Run::LocalUseModel => {
+            let model = if r == Run::LocalUseModel {
+                let Some(model) = local_sel() else { return };
+                if !crate::windows::local_load::choose(h, &model.id) { return; }
+                Some(model.id)
+            } else { None };
             let a = app();
             if crate::windows::local::sync_profile(&mut a.cfg, &a.data) { app::save_config(); }
-            let model = if r == Run::LocalUseModel { local_sel().map(|m| m.id) } else { None };
+            let load = model.is_some();
             if let Some(p) = a.cfg.profiles.iter_mut().find(|p| crate::core::local::is_builtin(&p.base_url)) {
                 if let Some(m) = model { p.model = m; }
+                p.effort = crate::core::local::Settings::load(&a.data).opts(&p.model).reasoning;
                 a.cfg.active = p.id.clone();
                 app::save_config();
                 app::update_header();
+                if load { app::preload_local(); }
                 st.status = "Chats now use local models.".into();
             }
             rebuild(st);
@@ -433,7 +440,7 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
             rebuild(st);
         }
         Run::LocalEngine => {
-            st.status = "Downloading the engine\u{2026}".into();
+            st.status = "Checking for the local engine\u{2026}".into();
             let hv = h as usize;
             std::thread::spawn(move || {
                 let m = match crate::windows::local::install_now() { Ok(()) => { crate::windows::local::scan_devices(); "The engine is ready.".to_string() } Err(e) => e };
@@ -443,7 +450,7 @@ pub(super) fn run(h: HWND, st: &mut St, r: Run) {
         Run::LocalReset => {
             if let Some(m) = local_sel() {
                 let mut ls = crate::core::local::Settings::load(&app().data);
-                ls.set_opts(&m.id, crate::core::local::Opts::default());
+                ls.set_opts(&m.id, crate::core::local::Opts::for_model(&m.id));
                 st.status = if ls.save(&app().data) { "Back to the defaults.".into() } else { "Couldn't save the model settings.".into() };
             }
             rebuild(st);

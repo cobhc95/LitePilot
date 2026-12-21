@@ -16,6 +16,7 @@ mod http;
 mod images;
 mod key_badges;
 mod local;
+mod local_load;
 mod install;
 mod memory_store;
 mod rtf;

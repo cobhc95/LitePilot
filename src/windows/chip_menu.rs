@@ -25,7 +25,7 @@ struct Menu {
     hwnd: HWND,
     query: String,
     sel: bool,
-    /// Current account's models first, then on-device models and matches from other accounts.
+    /// Current account's models first, followed by models available for cross-account search.
     models: Vec<Row>,
     /// True when the account in use has models from two or more makers: they get headings.
     makers: bool,
@@ -211,7 +211,7 @@ fn load_models() -> Vec<Row> {
     let mut v: Vec<Row> = vec![];
     // API accounts list what their key can use (found when the key was saved), but only the active one is shown.
     // Other logins' models show only while signed in.
-    // Local models on this PC are always listed, whichever account is in use.
+    // Rescan before opening so new downloads are available in the Local models account.
     if super::local::sync_profile(&mut a.cfg, &a.data) { app::save_config(); }
     let a = app();
     for p in a.cfg.profiles.iter().filter(|p| p.id == active || (p.is_login() && super::signin::usable(p)) || crate::core::local::is_builtin(&p.base_url)) {
@@ -266,8 +266,8 @@ impl Menu {
         let (words, _) = parse(&self.query);
         let active = &app().cfg.active;
         self.models.iter().enumerate().filter(|(_, m)| {
-            // Remote accounts beyond the active one show only while you type.
-            if m.3 != *active && words.is_empty() && !is_local(&m.3) { return false; }
+            // Local models stay in their own account, including while searching.
+            if m.3 != *active && (words.is_empty() || is_local(&m.3)) { return false; }
             let hay = format!("{} {} {}", m.0, m.1, m.4).to_lowercase();
             words.iter().all(|w| hay.contains(w.as_str()))
         }).map(|(i, _)| i).collect()
@@ -461,6 +461,15 @@ fn redraw() {
 fn set_effort(v: &str) {
     let a = app();
     let id = a.cfg.active.clone();
+    let current = a.cfg.active_profile();
+    if crate::core::local::is_builtin(&current.base_url) && crate::core::local::glimmer(&current.model) {
+        if !crate::core::local::EFFORTS.contains(&v) { return; }
+        let mut settings = crate::core::local::Settings::load(&a.data);
+        let mut opts = settings.opts(&current.model);
+        opts.reasoning = v.into();
+        settings.set_opts(&current.model, opts);
+        if !settings.save(&a.data) { return; }
+    }
     if let Some(p) = a.cfg.profiles.iter_mut().find(|p| p.id == id) { p.effort = v.to_string(); }
     app::save_config();
     app::update_header();
@@ -532,12 +541,15 @@ fn switch_account(back: bool) {
 fn pick_model(i: usize) {
     let (slug, effort, id) = MENU.with_borrow(|m| m.as_ref().map(|m| (m.models[i].1.clone(), parse(&m.query).1, m.models[i].3.clone()))).unwrap_or_default();
     close();
+    if is_local(&id) && !super::local_load::choose(app().hwnd, &slug) { return; }
     let a = app();
     // A model from another account switches to that account as well.
     if !id.is_empty() && a.cfg.profiles.iter().any(|p| p.id == id) { a.cfg.active = id.clone(); }
     if let Some(p) = a.cfg.profiles.iter_mut().find(|p| p.id == id) {
         p.model = slug;
-        if let Some(e) = effort { p.effort = e.to_string(); }
+        if crate::core::local::is_builtin(&p.base_url) {
+            p.effort = crate::core::local::Settings::load(&a.data).opts(&p.model).reasoning;
+        } else if let Some(e) = effort { p.effort = e.to_string(); }
     }
     app::changed_profile();
 }

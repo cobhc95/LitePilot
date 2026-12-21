@@ -153,7 +153,7 @@ pub struct App {
     chat: PathBuf,
     loaded: bool,
     gen: u64,
-    streaming: bool,
+    pub(super) streaming: bool,
     dirty: bool,
     stream_start: i32,
     /// Start of the latest question in the chat text, and whether the view is still holding it at the top
@@ -471,6 +471,7 @@ pub fn mem_dir() -> PathBuf {
 }
 
 thread_local! { static LAST_STAT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+thread_local! { static LOCAL_STATS: std::cell::RefCell<LocalStats> = Default::default(); }
 thread_local! {
     /// The tip under the newest reply, if one is showing.
     static TIP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1095,6 +1096,7 @@ pub(super) fn send_text(text: String) {
     unsafe { SetTimer(a.hwnd, ID_RENDER, 33, None); }
     a.t0 = Some(std::time::Instant::now());
     a.first_tok = None;
+    LOCAL_STATS.with_borrow_mut(|stats| *stats = LocalStats::default());
     a.out_chars = 0;
     a.tally = Default::default();
     a.in_chars = req_msgs.iter().map(|m| m.text.chars().count()).sum();
@@ -1185,10 +1187,13 @@ pub(super) fn send_text(text: String) {
 
 /// Why a picture can't go to this local model, and which ones can take it.
 fn no_vision_text(model: &str) -> String {
+    if !crate::core::local::Settings::load(&app().data).opts(model).vision {
+        return "This model is in text-only mode. Select it again, enable vision in Load local model, and try the image again.".into();
+    }
     let name = super::local::models().into_iter().find(|m| m.id == model).map_or_else(|| "This model".to_string(), |m| m.name);
     let can = super::local::vision_models();
     if can.is_empty() {
-        format!("{name} can't see pictures, and none of your local models has a vision add-on (an mmproj file in its folder). Send the message without the picture, or use an online account.")
+        format!("{name} can't see pictures. Send the message without the picture, or switch to a model with vision enabled.")
     } else {
         format!("{name} can't see pictures. Switch to {} to ask about it, or send the message without the picture.", can.join(", "))
     }
@@ -1240,7 +1245,7 @@ or NONE if there is nothing to save. Never save passwords, keys or other secrets
     let mut r = build_request_tools(f, base, model, key, &[Msg::new("user", &prompt)], att, "You keep a short list of facts about the user for their assistant.",
         "", &serde_json::Value::Null, &[], false);
     // A local engine: no thinking first, this is a one-line job.
-    if crate::core::local::is_builtin(base) {
+    if crate::core::local::is_builtin(base) && !crate::core::local::glimmer(model) {
         if let Ok(mut b) = serde_json::from_str::<serde_json::Value>(&r.body) { b["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false}); r.body = b.to_string(); }
     }
     let (text, err) = (RefCell::new(String::new()), RefCell::new(false));
@@ -1272,7 +1277,10 @@ fn finish(a: &mut App) {
             let rate = toks / if span < 0.5 { total } else { span }.max(0.25);
             // Third stat: every model call's tokens (tool rounds too), as reported; "~" marks an estimate.
             let est = ((a.in_chars + a.out_chars) / 4) as u64;
-            format!("{total:.0}s \u{00B7} {rate:.0} tok/s \u{00B7} {}", a.tally.label(est))
+            LOCAL_STATS.with_borrow(|stats| {
+                if stats.generated > 0 { stats.label(total) }
+                else { format!("{total:.0}s \u{00B7} {rate:.0} tok/s \u{00B7} {}", a.tally.label(est)) }
+            })
         }
         _ => String::new(),
     };
@@ -1381,6 +1389,9 @@ fn api_turn(f: ApiFormat, base: &str, model: &str, key: &str, msgs: &[Msg], att:
     let users: Vec<&str> = msgs.iter().filter(|m| m.role == "user").map(|m| m.text.as_str()).collect();
     let mut turn = super::tools::Turn::new(&users);
     let mut after: Vec<serde_json::Value> = vec![];
+    let local_opts = (crate::core::local::is_builtin(base) && crate::core::local::glimmer(model))
+        .then(|| crate::core::local::Settings::load(&data_dir()).opts(model));
+    let effort = local_opts.as_ref().map_or(effort, |o| o.reasoning.as_str());
     let (mut with_tools, mut asked, mut round, mut nudged) = (true, false, 0, false);
     let mut sys = system.to_string();
     sink(Event::Phase("Waiting for reply".into()));
@@ -1529,6 +1540,7 @@ fn on_event(gen: u64, e: Event) {
         Event::Status(t) => add_step(a, t),
         Event::Phase(t) => set_phase(a, t),
         Event::Tokens(n) => a.tally.add(n),
+        Event::LocalStats(stats) => LOCAL_STATS.with_borrow_mut(|total| total.merge(stats)),
         Event::Context(n) => context::reported(n),
         // Tool-call pieces and reasoning are used by the API account's tool loop and never reach the window.
         Event::ToolDelta { .. } | Event::Reasoning(_) => {}
@@ -1747,6 +1759,9 @@ pub fn api_models(p: &Profile) -> Vec<crate::core::models::Found> {
 /// The efforts the account can step through in the menu, "Default" (empty) first: Low to High for Claude and ChatGPT,
 /// and for an API account whatever the model in use accepts (none at all for a model that doesn't reason).
 pub fn effort_choices(p: &Profile) -> Vec<String> {
+    if crate::core::local::is_builtin(&p.base_url) && crate::core::local::glimmer(&p.model) {
+        return crate::core::local::EFFORTS.map(String::from).to_vec();
+    }
     let mut v = vec![String::new()];
     if p.kind == "gemini" {
         // The effort levels the chosen model has (none for a model without variants, or on Default).
